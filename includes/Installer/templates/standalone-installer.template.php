@@ -1,0 +1,3394 @@
+<?php
+/**
+ * WP Backup & Migrator — Standalone Migration Installer / Bootstrap
+ *
+ * This standalone script deploys a WP Backup & Migrator package to a destination server
+ * independently of WordPress core. It requires only standard PHP 7.4+ with mysqli and zip.
+ *
+ * @package WP_Backup_Migrator
+ * @subpackage Standalone_Installer
+ */
+
+// 1. Strict Environment & Error Handling Setup
+ini_set('display_errors', '0');
+error_reporting(E_ALL);
+
+// Ensure minimum PHP version
+if (PHP_VERSION_ID < 70400) {
+    http_response_code(500);
+    echo '<!DOCTYPE html><html><head><title>Unsupported PHP Version</title></head><body style="font-family:sans-serif;padding:40px;background:#f0f0f1;">' .
+         '<div style="max-width:600px;margin:auto;background:#fff;padding:30px;border-radius:8px;box-shadow:0 1px 3px rgba(0,0,0,0.1);">' .
+         '<h2 style="color:#d63638;">Unsupported PHP Version</h2>' .
+         '<p>The WP Backup & Migrator Standalone Installer requires <strong>PHP 7.4.0</strong> or newer. Your current server is running PHP ' . htmlspecialchars(PHP_VERSION) . '.</p>' .
+         '</div></body></html>';
+    exit;
+}
+
+// Configuration placeholder injected by InstallerBuilder
+/* {{WBM_EMBEDDED_CONFIG}} */
+
+if (!isset($embeddedConfig) || !is_array($embeddedConfig)) {
+    $embeddedConfig = [
+        'generator_version' => '0.1.0',
+        'generated_at'      => gmdate('c'),
+        'package_id'        => null,
+        'package_name'      => null,
+        'token_hash'        => null,
+        'password_hash'     => null,
+    ];
+}
+
+define('WBM_INSTALLER_VERSION', $embeddedConfig['generator_version'] ?? '0.1.0');
+define('WBM_INSTALLER_FILE', __FILE__);
+define('WBM_TARGET_DIR', __DIR__);
+define('WBM_STAGING_DIR', __DIR__ . '/.wbm_installer_staging');
+define('WBM_DONE_LOCK', __DIR__ . '/.wbm_installer_done.lock');
+define('WBM_RUN_LOCK', __DIR__ . '/.wbm_installer.lock');
+define('WBM_INSTALLER_LOG_DIR', __DIR__ . '/.wbm_installer_logs');
+define('WBM_INSTALLER_LOG_ID', substr(hash('sha256', basename(__FILE__)), 0, 16));
+
+// 2. Check for Permanent Post-Migration Lockout
+if (file_exists(WBM_DONE_LOCK)) {
+    if (isset($_POST['action']) && $_POST['action'] === 'unlock_installer') {
+        @unlink(WBM_DONE_LOCK);
+        if (session_status() === PHP_SESSION_NONE) {
+            session_start();
+        }
+        unset($_SESSION['wbm_installer'], $_SESSION['wbm_deploy_state'], $_SESSION['wbm_authenticated']);
+        header('Location: ' . basename(WBM_INSTALLER_FILE));
+        exit;
+    }
+
+    http_response_code(403);
+    echo '<!DOCTYPE html><html><head><title>Installer Locked</title><style>' .
+         'body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#f0f2f5;padding:40px;display:flex;justify-content:center;margin:0;}' .
+         '.box{max-width:580px;background:#fff;padding:36px;border-radius:8px;box-shadow:0 2px 10px rgba(0,0,0,0.08);border-left:4px solid #00a32a;}' .
+         'h2{margin:0 0 12px;color:#1d2327;font-size:22px;}p{color:#50575e;line-height:1.6;font-size:14px;margin:8px 0;}' .
+         '.btn{display:inline-block;padding:9px 18px;border-radius:4px;font-weight:600;font-size:14px;text-decoration:none;cursor:pointer;border:1px solid transparent;}' .
+         '.btn-primary{background:#2271b1;color:#fff;}' .
+         '.btn-primary:hover{background:#135e96;}' .
+         '.btn-outline{background:#f6f7f7;color:#2271b1;border-color:#2271b1;}' .
+         '.btn-outline:hover{background:#edf3f8;}' .
+         '</style></head><body>' .
+         '<div class="box">' .
+         '<h2>Migration Completed &amp; Installer Locked</h2>' .
+         '<p>This standalone migration installer has already executed successfully and has been locked to protect your site.</p>' .
+         '<p>For security, please delete this installer file (<code>' . htmlspecialchars(basename(WBM_INSTALLER_FILE)) . '</code>) from your server once you are satisfied with your migration.</p>' .
+         '<div style="display:flex;gap:12px;align-items:center;margin-top:24px;flex-wrap:wrap;">' .
+         '<a href="./wp-admin/admin.php?page=wp-backup-migrator" class="btn btn-primary">Admin Login &amp; Auto-Cleanup &rarr;</a>' .
+         '<a href="./" class="btn btn-outline">Visit Website</a>' .
+         '<form method="POST" onsubmit="return confirm(\'Are you sure you want to unlock this installer and restore the backup again? This will allow you to overwrite or re-deploy the database and files.\');" style="margin:0;">' .
+         '<input type="hidden" name="action" value="unlock_installer">' .
+         '<button type="submit" class="btn btn-outline">&#8634; Restore Backup Again / Re-run Installer</button>' .
+         '</form>' .
+         '</div>' .
+         '</div></body></html>';
+    exit;
+}
+
+// 3. Initialize Secure Session
+if (session_status() === PHP_SESSION_NONE) {
+    session_set_cookie_params([
+        'lifetime' => 7200,
+        'path'     => '/',
+        'httponly' => true,
+        'samesite' => 'Lax',
+    ]);
+    session_start();
+}
+
+// Standalone Installer Engine Class
+class WbmStandaloneInstaller
+{
+    private $config;
+
+    public function __construct(array $config)
+    {
+        $this->config = $config;
+    }
+
+    /**
+     * Dispatch incoming request (AJAX API or Render HTML).
+     */
+    public function run()
+    {
+        $action = $_POST['action'] ?? ($_GET['action'] ?? null);
+
+        if ($action) {
+            $this->handleApiRequest((string) $action);
+            exit;
+        }
+
+        $this->logBootstrap('INFO', 'Standalone installer UI initialized (PHP ' . PHP_VERSION . ', id: ' . WBM_INSTALLER_LOG_ID . ').');
+        $this->renderHtml();
+    }
+
+    /**
+     * Handle AJAX API actions.
+     */
+    private function handleApiRequest(string $action)
+    {
+        header('Content-Type: application/json; charset=utf-8');
+
+        // Actions exempt from CSRF / Auth check
+        if ($action === 'auth') {
+            $this->actionAuth();
+            return;
+        }
+
+        if ($action === 'status') {
+            $this->actionStatus();
+            return;
+        }
+
+        // All other actions require authentication & CSRF validation
+        $this->validateAuthAndCsrf();
+
+        switch ($action) {
+            case 'check_environment':
+                $this->actionCheckEnvironment();
+                break;
+            case 'discover_packages':
+                $this->actionDiscoverPackages();
+                break;
+            case 'validate_package':
+                $this->actionValidatePackage();
+                break;
+            case 'test_database':
+                $this->actionTestDatabase();
+                break;
+            case 'get_wp_config_db':
+                $this->actionGetWpConfigDb();
+                break;
+            case 'migration_preview':
+                $this->actionMigrationPreview();
+                break;
+            case 'migration_verify':
+                $this->actionMigrationVerify();
+                break;
+            case 'deploy_slice':
+                $this->actionDeploySlice();
+                break;
+            case 'cleanup':
+                $this->actionCleanup();
+                break;
+            default:
+                http_response_code(400);
+                echo json_encode(['success' => false, 'error' => 'Invalid action.']);
+                break;
+        }
+    }
+
+    /**
+     * Validate session authentication and CSRF token.
+     */
+    private function validateAuthAndCsrf()
+    {
+        $hasToken = !empty($this->config['token_hash']) || !empty($this->config['password_hash']);
+
+        if (empty($_SESSION['wbm_authenticated'])) {
+            // When no password or token was configured, automatically authenticate session
+            if (!$hasToken) {
+                $_SESSION['wbm_authenticated'] = true;
+                if (empty($_SESSION['wbm_csrf_token'])) {
+                    $_SESSION['wbm_csrf_token'] = bin2hex(random_bytes(32));
+                }
+            } else {
+                http_response_code(401);
+                echo json_encode(['success' => false, 'error' => 'Authentication required. Please enter your installer password.']);
+                exit;
+            }
+        }
+
+        $token = $_SERVER['HTTP_X_WBM_CSRF'] ?? ($_POST['csrf_token'] ?? null);
+        $sessionToken = $_SESSION['wbm_csrf_token'] ?? null;
+
+        if (!$token || !$sessionToken || !hash_equals($sessionToken, $token)) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'error' => 'CSRF verification failed. Please reload the installer page.']);
+            exit;
+        }
+    }
+
+    /**
+     * Action: Authentication & CSRF issuance.
+     */
+    private function actionAuth()
+    {
+        // Rate limiting check
+        $attempts = $_SESSION['wbm_auth_attempts'] ?? 0;
+        $lockoutUntil = $_SESSION['wbm_auth_lockout'] ?? 0;
+
+        if (time() < $lockoutUntil) {
+            $rem = $lockoutUntil - time();
+            http_response_code(429);
+            echo json_encode(['success' => false, 'error' => "Too many failed attempts. Locked out for {$rem} seconds."]);
+            return;
+        }
+
+        $token = trim((string) ($_POST['token'] ?? ''));
+        $expectedHash = $this->config['token_hash'] ?? null;
+        $expectedPassHash = $this->config['password_hash'] ?? null;
+
+        $valid = false;
+
+        // If no token or password was configured, allow empty token on first setup
+        if (empty($expectedHash) && empty($expectedPassHash)) {
+            $valid = true;
+        } else {
+            if ($expectedHash && hash_equals($expectedHash, hash('sha256', $token))) {
+                $valid = true;
+            } elseif ($expectedPassHash && password_verify($token, $expectedPassHash)) {
+                $valid = true;
+            }
+        }
+
+        if (!$valid) {
+            $attempts++;
+            $_SESSION['wbm_auth_attempts'] = $attempts;
+            if ($attempts >= 5) {
+                $_SESSION['wbm_auth_lockout'] = time() + 300; // 5 min lockout
+            }
+            $this->logBootstrap('WARNING', 'Authentication failed (attempt ' . ($_SESSION['wbm_auth_attempts'] ?? 1) . ').');
+            $this->logInstaller('WARNING', 'Installer authentication failed.');
+            http_response_code(401);
+            echo json_encode(['success' => false, 'error' => 'Invalid access token or password.']);
+            return;
+        }
+
+        // Reset rate limit on success
+        $_SESSION['wbm_auth_attempts'] = 0;
+        $_SESSION['wbm_auth_lockout'] = 0;
+        $_SESSION['wbm_authenticated'] = true;
+        $this->logBootstrap('INFO', 'Authentication succeeded.');
+        $this->logInstaller('INFO', 'Installer authentication succeeded.');
+
+        if (empty($_SESSION['wbm_csrf_token'])) {
+            $_SESSION['wbm_csrf_token'] = bin2hex(random_bytes(32));
+        }
+
+        echo json_encode([
+            'success'      => true,
+            'csrf_token'   => $_SESSION['wbm_csrf_token'],
+            'package_id'   => $this->config['package_id'] ?? null,
+            'package_name' => $this->config['package_name'] ?? null,
+        ]);
+    }
+
+    /**
+     * Action: Status query.
+     */
+    private function actionStatus()
+    {
+        $hasToken = !empty($this->config['token_hash']) || !empty($this->config['password_hash']);
+        if (!$hasToken && empty($_SESSION['wbm_authenticated'])) {
+            $_SESSION['wbm_authenticated'] = true;
+            if (empty($_SESSION['wbm_csrf_token'])) {
+                $_SESSION['wbm_csrf_token'] = bin2hex(random_bytes(32));
+            }
+        }
+
+        $authenticated = !empty($_SESSION['wbm_authenticated']);
+        echo json_encode([
+            'success'       => true,
+            'authenticated' => $authenticated,
+            'csrf_token'    => $authenticated ? ($_SESSION['wbm_csrf_token'] ?? null) : null,
+            'package_id'    => $this->config['package_id'] ?? null,
+            'package_name'  => $this->config['package_name'] ?? null,
+            'has_token'     => $hasToken,
+        ]);
+    }
+
+    /**
+     * Action: System environment & requirement checks.
+     */
+    private function actionCheckEnvironment()
+    {
+        $checks = [
+            'php_version' => [
+                'name'     => 'PHP Version',
+                'required' => '>= 7.4.0',
+                'current'  => PHP_VERSION,
+                'pass'     => PHP_VERSION_ID >= 70400,
+            ],
+            'ext_mysqli' => [
+                'name'     => 'MySQLi Extension',
+                'required' => 'Loaded',
+                'current'  => extension_loaded('mysqli') ? 'Loaded' : 'Missing',
+                'pass'     => extension_loaded('mysqli'),
+            ],
+            'ext_zip' => [
+                'name'     => 'Zip Extension (ZipArchive)',
+                'required' => 'Loaded',
+                'current'  => class_exists('ZipArchive') ? 'Loaded' : 'Missing',
+                'pass'     => class_exists('ZipArchive'),
+            ],
+            'ext_json' => [
+                'name'     => 'JSON Extension',
+                'required' => 'Loaded',
+                'current'  => extension_loaded('json') ? 'Loaded' : 'Missing',
+                'pass'     => extension_loaded('json'),
+            ],
+            'ext_mbstring' => [
+                'name'     => 'MBString Extension',
+                'required' => 'Recommended',
+                'current'  => extension_loaded('mbstring') ? 'Loaded' : 'Missing',
+                'pass'     => extension_loaded('mbstring'),
+            ],
+            'writable_dir' => [
+                'name'     => 'Target Directory Permissions',
+                'required' => 'Writable',
+                'current'  => is_writable(WBM_TARGET_DIR) ? 'Writable' : 'Read-only',
+                'pass'     => is_writable(WBM_TARGET_DIR),
+            ],
+        ];
+
+        $allPassed = true;
+        foreach ($checks as $k => $c) {
+            if ($k !== 'ext_mbstring' && !$c['pass']) {
+                $allPassed = false;
+            }
+        }
+
+        $freeBytes = @disk_free_space(WBM_TARGET_DIR);
+        $checks['disk_space'] = [
+            'name'     => 'Available Disk Space',
+            'required' => 'At least package size',
+            'current'  => $freeBytes !== false ? $this->formatBytes($freeBytes) : 'Unknown',
+            'pass'     => $freeBytes === false || $freeBytes > (20 * 1024 * 1024),
+        ];
+
+        $this->logBootstrap('INFO', 'Environment checks executed (can_deploy=' . ($allPassed ? 'true' : 'false') . ', PHP=' . PHP_VERSION . ').');
+        $this->logInstaller('INFO', 'Environment checks completed (can_deploy=' . ($allPassed ? 'true' : 'false') . ').');
+
+        echo json_encode([
+            'success'    => true,
+            'can_deploy' => $allPassed,
+            'checks'     => $checks,
+        ]);
+    }
+
+    /**
+     * Action: Discover backup packages in current directory.
+     */
+    private function actionDiscoverPackages()
+    {
+        $packages = [];
+        $dir = WBM_TARGET_DIR;
+        $files = @scandir($dir);
+
+        if (is_array($files)) {
+            foreach ($files as $file) {
+                if ($file === '.' || $file === '..' || !preg_match('/\.zip$/i', $file)) {
+                    continue;
+                }
+                $zipPath = $dir . DIRECTORY_SEPARATOR . $file;
+                if (!is_file($zipPath) || !is_readable($zipPath)) {
+                    continue;
+                }
+                $info = $this->inspectZipPackage($zipPath);
+                if ($info) {
+                    $mtime = (int) (@filemtime($zipPath) ?: 0);
+                    $packages[] = [
+                        'file_name'  => $file,
+                        'file_size'  => (int) filesize($zipPath),
+                        'size_fmt'   => $this->formatBytes((int) filesize($zipPath)),
+                        'manifest'   => $info['manifest'],
+                        'is_default' => false,
+                        'mtime'      => $mtime,
+                    ];
+                }
+            }
+        }
+
+        if (!empty($packages)) {
+            // Sort by mtime descending (newest package first)
+            usort($packages, function ($a, $b) {
+                return $b['mtime'] <=> $a['mtime'];
+            });
+
+            // Mark default package (configured name match or fallback to first/newest)
+            $matched = false;
+            $configuredName = $this->config['package_name'] ?? null;
+            if ($configuredName) {
+                foreach ($packages as &$pkg) {
+                    if ($pkg['file_name'] === $configuredName) {
+                        $pkg['is_default'] = true;
+                        $matched = true;
+                        break;
+                    }
+                }
+                unset($pkg);
+            }
+
+            if (!$matched && !empty($packages)) {
+                $packages[0]['is_default'] = true;
+            }
+        }
+
+        $this->logBootstrap('INFO', 'Package discovery completed (' . count($packages) . ' package(s) found).');
+
+        echo json_encode([
+            'success'  => true,
+            'packages' => $packages,
+            'count'    => count($packages),
+        ]);
+    }
+
+    /**
+     * Action: Validate chosen package.
+     */
+    private function actionValidatePackage()
+    {
+        $pkgFile = trim((string) ($_POST['package_file'] ?? ''));
+        $pkgFile = basename($pkgFile); // Path traversal defense
+
+        $zipPath = WBM_TARGET_DIR . DIRECTORY_SEPARATOR . $pkgFile;
+        if (!file_exists($zipPath) || !is_file($zipPath)) {
+            http_response_code(404);
+            echo json_encode(['success' => false, 'error' => "Package archive file '{$pkgFile}' not found in target directory."]);
+            return;
+        }
+
+        $info = $this->inspectZipPackage($zipPath);
+        if (!$info) {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'error' => "The selected ZIP file is not a valid WP Backup & Migrator package (manifest.json missing or malformed)."]);
+            return;
+        }
+
+        // Validate archive entries for traversal and malicious entries
+        $validation = $this->validateArchiveEntries($zipPath, $info['manifest']);
+        if (!$validation['valid']) {
+            $this->logBootstrap('ERROR', "Package validation failed for {$pkgFile}: " . implode('; ', $validation['errors']));
+            http_response_code(400);
+            echo json_encode([
+                'success' => false,
+                'error'   => 'Package validation failed: ' . implode('; ', $validation['errors']),
+                'errors'  => $validation['errors'],
+            ]);
+            return;
+        }
+
+        $this->logBootstrap('INFO', "Package validated successfully: {$pkgFile}.");
+
+        echo json_encode([
+            'success'   => true,
+            'package'   => [
+                'file_name' => $pkgFile,
+                'file_size' => filesize($zipPath),
+                'size_fmt'  => $this->formatBytes(filesize($zipPath)),
+            ],
+            'manifest'  => $info['manifest'],
+            'summary'   => $validation['summary'],
+        ]);
+    }
+
+    /**
+     * Action: Test destination database connection & privileges.
+     */
+    private function actionTestDatabase()
+    {
+        $host = trim((string) ($_POST['db_host'] ?? 'localhost'));
+        $user = trim((string) ($_POST['db_user'] ?? ''));
+        $pass = (string) ($_POST['db_pass'] ?? '');
+        $name = trim((string) ($_POST['db_name'] ?? ''));
+        $prefix = trim((string) ($_POST['db_prefix'] ?? 'wp_'));
+
+        if ($user === '' || $name === '') {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'error' => 'Database username and database name are required.']);
+            return;
+        }
+
+        // Parse host:port or socket
+        $port = 3306;
+        $socket = null;
+        if (strpos($host, ':') !== false) {
+            list($host, $portOrSocket) = explode(':', $host, 2);
+            if (is_numeric($portOrSocket)) {
+                $port = (int) $portOrSocket;
+            } else {
+                $socket = $portOrSocket;
+            }
+        }
+
+        // Suppress warnings on connection failure
+        mysqli_report(MYSQLI_REPORT_OFF);
+        $conn = @new mysqli($host, $user, $pass, $name, $port, $socket);
+
+        if ($conn->connect_errno) {
+            $cleanMsg = $this->sanitizeDbError($conn->connect_error);
+            $this->logInstaller('ERROR', "Database connection test failed: {$cleanMsg}");
+            http_response_code(400);
+            echo json_encode(['success' => false, 'error' => "Database connection failed: {$cleanMsg}"]);
+            return;
+        }
+
+        // Test database privileges with a temporary probe table
+        $probeTable = $prefix . 'wbm_probe_' . bin2hex(random_bytes(4));
+        $canCreate = $conn->query("CREATE TABLE `{$probeTable}` (`id` INT PRIMARY KEY) ENGINE=InnoDB");
+        if (!$canCreate) {
+            $err = $this->sanitizeDbError($conn->error);
+            $conn->close();
+            http_response_code(400);
+            echo json_encode(['success' => false, 'error' => "Database privilege check failed (Cannot CREATE TABLE): {$err}"]);
+            return;
+        }
+
+        $canInsert = $conn->query("INSERT INTO `{$probeTable}` (`id`) VALUES (1)");
+        $canDrop = $conn->query("DROP TABLE `{$probeTable}`");
+
+        // Count existing tables in target database
+        $tablesRes = $conn->query("SHOW TABLES");
+        $existingCount = $tablesRes ? $tablesRes->num_rows : 0;
+
+        $serverVer = $conn->server_info;
+        $conn->close();
+
+        $this->logInstaller('INFO', "Database connection and privilege probe succeeded (MySQL {$serverVer}, existing_tables={$existingCount}).");
+
+        echo json_encode([
+            'success'         => true,
+            'server_version'  => $serverVer,
+            'existing_tables' => $existingCount,
+            'warnings'        => $existingCount > 0 ? ["Target database contains {$existingCount} existing tables. Existing tables with matching prefixes may be overwritten."] : [],
+        ]);
+    }
+
+    /**
+     * Action: Retrieve database credentials from existing wp-config.php.
+     */
+    private function actionGetWpConfigDb()
+    {
+        $targetDir = trim((string) ($_POST['target_dir'] ?? WBM_TARGET_DIR));
+        $filePath = null;
+        if (file_exists($targetDir . '/wp-config.php')) {
+            $filePath = $targetDir . '/wp-config.php';
+        } elseif (file_exists(dirname($targetDir) . '/wp-config.php') && !file_exists(dirname($targetDir) . '/wp-settings.php')) {
+            $filePath = dirname($targetDir) . '/wp-config.php';
+        }
+
+        $details = self::parseWpConfigDbDetails($filePath);
+        if ($details) {
+            echo json_encode(['success' => true, 'found' => true, 'details' => $details]);
+        } else {
+            echo json_encode(['success' => true, 'found' => false]);
+        }
+    }
+
+    /**
+     * Parse database credentials from an existing wp-config.php file.
+     *
+     * @param string|null $filePath Path to wp-config.php (optional).
+     * @return array|null Parsed database connection parameters or null if not found.
+     */
+    public static function parseWpConfigDbDetails(?string $filePath = null): ?array
+    {
+        if ($filePath === null) {
+            if (file_exists(WBM_TARGET_DIR . '/wp-config.php')) {
+                $filePath = WBM_TARGET_DIR . '/wp-config.php';
+            } elseif (file_exists(dirname(WBM_TARGET_DIR) . '/wp-config.php') && !file_exists(dirname(WBM_TARGET_DIR) . '/wp-settings.php')) {
+                $filePath = dirname(WBM_TARGET_DIR) . '/wp-config.php';
+            }
+        }
+
+        if (!$filePath || !is_file($filePath) || !is_readable($filePath)) {
+            return null;
+        }
+
+        $content = @file_get_contents($filePath);
+        if ($content === false || empty($content)) {
+            return null;
+        }
+
+        $details = [
+            'found'     => true,
+            'file_path' => $filePath,
+            'db_name'   => '',
+            'db_user'   => '',
+            'db_pass'   => '',
+            'db_host'   => 'localhost',
+            'db_prefix' => 'wp_',
+        ];
+
+        if (preg_match("/define\s*\(\s*['\"]DB_NAME['\"]\s*,\s*['\"]([^'\"]*)['\"]\s*\)/i", $content, $m)) {
+            $details['db_name'] = $m[1];
+        }
+        if (preg_match("/define\s*\(\s*['\"]DB_USER['\"]\s*,\s*['\"]([^'\"]*)['\"]\s*\)/i", $content, $m)) {
+            $details['db_user'] = $m[1];
+        }
+        if (preg_match("/define\s*\(\s*['\"]DB_PASSWORD['\"]\s*,\s*['\"]([^'\"]*)['\"]\s*\)/i", $content, $m)) {
+            $details['db_pass'] = $m[1];
+        }
+        if (preg_match("/define\s*\(\s*['\"]DB_HOST['\"]\s*,\s*['\"]([^'\"]*)['\"]\s*\)/i", $content, $m)) {
+            $details['db_host'] = $m[1];
+        }
+        if (preg_match('/\$table_prefix\s*=\s*[\'"]([^\'"]*)[\'"]\s*;/i', $content, $m)) {
+            $details['db_prefix'] = $m[1];
+        }
+
+        if (empty($details['db_name'])) {
+            return null;
+        }
+
+        return $details;
+    }
+
+    /**
+     * Action: Multi-step deployment slice.
+     */
+    private function actionDeploySlice()
+    {
+        // Concurrency lock
+        $lockFp = @fopen(WBM_RUN_LOCK, 'c+');
+        if (!$lockFp || !flock($lockFp, LOCK_EX | LOCK_NB)) {
+            http_response_code(409);
+            echo json_encode(['success' => false, 'error' => 'Another migration operation is currently running in this directory.']);
+            return;
+        }
+
+        try {
+            $phase = trim((string) ($_POST['phase'] ?? 'init'));
+            $pkgFile = basename(trim((string) ($_POST['package_file'] ?? '')));
+            $zipPath = WBM_TARGET_DIR . DIRECTORY_SEPARATOR . $pkgFile;
+
+            if (!file_exists($zipPath)) {
+                throw new \RuntimeException("Package archive file '{$pkgFile}' not found.");
+            }
+
+            switch ($phase) {
+                case 'init':
+                    $this->deployInit($zipPath);
+                    break;
+                case 'import_db':
+                    $this->deployImportDb();
+                    break;
+                case 'extract_files':
+                    $this->deployExtractFiles($zipPath);
+                    break;
+                case 'search_replace':
+                    $this->deploySearchReplace();
+                    break;
+                case 'configure_wp':
+                    $this->deployConfigureWp();
+                    break;
+                case 'verify_migration':
+                    $this->deployVerifyMigration();
+                    break;
+                default:
+                    throw new \InvalidArgumentException("Unknown deployment phase: {$phase}");
+            }
+        } catch (\Throwable $e) {
+            $safeErr = $this->sanitizeDbError($e->getMessage());
+            $this->logInstaller('ERROR', "Deployment phase '{$phase}' failed: {$safeErr}");
+            http_response_code(500);
+            echo json_encode([
+                'success' => false,
+                'error'   => $safeErr,
+            ]);
+        } finally {
+            if ($lockFp) {
+                flock($lockFp, LOCK_UN);
+                fclose($lockFp);
+                @unlink(WBM_RUN_LOCK);
+            }
+        }
+    }
+
+    /**
+     * Phase: Initialization & staging setup.
+     */
+    private function deployInit(string $zipPath)
+    {
+        if (!file_exists(WBM_STAGING_DIR)) {
+            @mkdir(WBM_STAGING_DIR, 0755, true);
+        }
+
+        $zip = new ZipArchive();
+        if ($zip->open($zipPath, ZipArchive::RDONLY) !== true) {
+            throw new \RuntimeException("Failed to open backup ZIP archive.");
+        }
+
+        $hasDatabase = false;
+        $sqlEntry = $zip->locateName('database.sql');
+        if ($sqlEntry !== false) {
+            $hasDatabase = true;
+            // Extract database.sql to staging directory
+            $zip->extractTo(WBM_STAGING_DIR, ['database.sql']);
+        }
+
+        $manifestStr = $zip->getFromName('manifest.json');
+        $manifest = $manifestStr ? json_decode($manifestStr, true) : null;
+        $zip->close();
+
+        $sourcePrefix = '';
+        if (is_array($manifest)) {
+            $sourcePrefix = trim((string) ($manifest['source_site']['table_prefix'] ?? ($manifest['database']['table_prefix'] ?? '')));
+        }
+        $postedPrefix = trim((string) ($_POST['db_prefix'] ?? 'wp_'));
+        $effectivePrefix = ($hasDatabase && $sourcePrefix !== '') ? $sourcePrefix : ($postedPrefix !== '' ? $postedPrefix : 'wp_');
+
+        $dbCreds = [
+            'host'   => trim((string) ($_POST['db_host'] ?? 'localhost')),
+            'user'   => trim((string) ($_POST['db_user'] ?? '')),
+            'pass'   => (string) ($_POST['db_pass'] ?? ''),
+            'name'   => trim((string) ($_POST['db_name'] ?? '')),
+            'prefix' => $effectivePrefix,
+        ];
+
+        // Save session migration state
+        $_SESSION['wbm_deploy_state'] = [
+            'package_file'    => basename($zipPath),
+            'has_database'    => $hasDatabase,
+            'db_sql_path'     => $hasDatabase ? WBM_STAGING_DIR . '/database.sql' : null,
+            'db_sql_offset'   => 0,
+            'db_statements'   => 0,
+            'file_cursor'     => 0,
+            'files_extracted' => 0,
+            'manifest'        => $manifest,
+            'source_url'      => trim((string) ($_POST['source_url'] ?? ($manifest['source_site']['url'] ?? ($manifest['source_site']['home_url'] ?? '')))),
+            'dest_url'        => trim((string) ($_POST['dest_url'] ?? '')),
+            'source_path'     => trim((string) ($_POST['source_path'] ?? ($manifest['source_site']['root_path'] ?? ''))),
+            'dest_path'       => trim((string) ($_POST['dest_path'] ?? WBM_TARGET_DIR)),
+            'db_creds'        => $dbCreds,
+        ];
+
+        $this->logBootstrap('INFO', 'Bootstrap staging initialized for ' . basename($zipPath) . ' (has_database=' . ($hasDatabase ? 'true' : 'false') . ', prefix=' . $effectivePrefix . ').');
+        $this->logInstaller('INFO', 'Deployment initialized for package ' . basename($zipPath) . ' (has_database=' . ($hasDatabase ? 'true' : 'false') . ', prefix=' . $effectivePrefix . ').');
+
+        echo json_encode([
+            'success'      => true,
+            'phase'        => 'init',
+            'next_phase'   => $hasDatabase ? 'import_db' : 'extract_files',
+            'has_database' => $hasDatabase,
+            'progress'     => 10,
+            'message'      => "Initialization complete (using prefix '{$effectivePrefix}'). Starting database import...",
+        ]);
+    }
+
+    /**
+     * Drop all existing tables and views on an active mysqli connection before importing.
+     */
+    private function dropExistingDatabaseTables(\mysqli $conn): int
+    {
+        $dropped = 0;
+        $conn->query("SET FOREIGN_KEY_CHECKS=0");
+        $res = $conn->query("SHOW FULL TABLES");
+        if ($res) {
+            $tables = [];
+            $views = [];
+            while ($row = $res->fetch_row()) {
+                $tblName = (string) ($row[0] ?? '');
+                $tblType = strtoupper((string) ($row[1] ?? 'BASE TABLE'));
+                if ($tblName === '') {
+                    continue;
+                }
+                if ($tblType === 'VIEW') {
+                    $views[] = $tblName;
+                } else {
+                    $tables[] = $tblName;
+                }
+            }
+            $res->free();
+
+            foreach ($views as $v) {
+                $safe = str_replace('`', '``', $v);
+                if ($conn->query("DROP VIEW IF EXISTS `{$safe}`")) {
+                    $dropped++;
+                }
+            }
+            foreach ($tables as $t) {
+                $safe = str_replace('`', '``', $t);
+                if ($conn->query("DROP TABLE IF EXISTS `{$safe}`")) {
+                    $dropped++;
+                }
+            }
+        }
+        return $dropped;
+    }
+
+    /**
+     * Phase: Standalone database import.
+     */
+    private function deployImportDb()
+    {
+        $state = &$_SESSION['wbm_deploy_state'];
+        if (!$state || empty($state['db_sql_path']) || !file_exists($state['db_sql_path'])) {
+            throw new \RuntimeException("Database SQL dump missing from staging directory.");
+        }
+
+        $creds = $state['db_creds'];
+        $host = $creds['host'];
+        $user = $creds['user'];
+        $pass = $creds['pass'];
+        $name = $creds['name'];
+
+        $port = 3306;
+        $socket = null;
+        if (strpos($host, ':') !== false) {
+            list($host, $portOrSocket) = explode(':', $host, 2);
+            if (is_numeric($portOrSocket)) {
+                $port = (int) $portOrSocket;
+            } else {
+                $socket = $portOrSocket;
+            }
+        }
+
+        mysqli_report(MYSQLI_REPORT_OFF);
+        $conn = @new mysqli($host, $user, $pass, $name, $port, $socket);
+        if ($conn->connect_errno) {
+            throw new \RuntimeException("Database connection failed: " . $this->sanitizeDbError($conn->connect_error));
+        }
+
+        $conn->set_charset('utf8mb4');
+        $conn->query("SET FOREIGN_KEY_CHECKS=0");
+
+        $sqlPath = $state['db_sql_path'];
+        $offset = (int) ($state['db_sql_offset'] ?? 0);
+        $fileSize = filesize($sqlPath);
+
+        if ($offset === 0) {
+            $droppedCount = $this->dropExistingDatabaseTables($conn);
+            if ($droppedCount > 0) {
+                $this->logInstaller('INFO', "Dropped {$droppedCount} existing table(s)/view(s) in target database prior to import.");
+            }
+        }
+
+        $fp = fopen($sqlPath, 'rb');
+        if (!$fp) {
+            throw new \RuntimeException("Cannot open database.sql for reading.");
+        }
+
+        if ($offset > 0) {
+            fseek($fp, $offset);
+        }
+
+        $startTime = microtime(true);
+        $budgetSeconds = 6.0; // Bounded slice budget
+        $statementsRun = (int) ($state['db_statements'] ?? 0);
+
+        $currentStmt = '';
+        $inString = false;
+        $stringChar = '';
+        $escaped = false;
+        $done = false;
+        $yielded = false;
+        $lastCompletedOffset = $offset;
+        $currentOffset = $offset;
+
+        try {
+            while (!feof($fp)) {
+                if ((microtime(true) - $startTime) >= $budgetSeconds && $lastCompletedOffset > $offset) {
+                    $yielded = true;
+                    break;
+                }
+
+                $lineStartOffset = ftell($fp);
+                $line = fgets($fp, 65536);
+                if ($line === false) break;
+
+                // Skip full-line SQL comments when not inside a string or active statement
+                if (!$inString && trim($currentStmt) === '') {
+                    $trimmedLine = ltrim($line);
+                    if ($trimmedLine === '' || strpos($trimmedLine, '--') === 0 || strpos($trimmedLine, '#') === 0) {
+                        $lastCompletedOffset = ftell($fp);
+                        continue;
+                    }
+                }
+
+                $len = strlen($line);
+                for ($i = 0; $i < $len; $i++) {
+                    $ch = $line[$i];
+
+                    if ($inString) {
+                        if ($escaped) {
+                            $escaped = false;
+                        } elseif ($ch === '\\') {
+                            $escaped = true;
+                        } elseif ($ch === $stringChar) {
+                            $inString = false;
+                        }
+                        $currentStmt .= $ch;
+                    } else {
+                        if ($ch === "'" || $ch === '"') {
+                            $inString = true;
+                            $stringChar = $ch;
+                            $currentStmt .= $ch;
+                        } elseif ($ch === ';') {
+                            $stmtToExecute = trim($currentStmt);
+                            $currentStmt = '';
+                            if ($stmtToExecute !== '' && !preg_match('/^-- WBM_TABLE_CREATION_END/i', $stmtToExecute)) {
+                                $res = $conn->query($stmtToExecute);
+                                if (!$res && $conn->errno) {
+                                    throw new \RuntimeException("SQL execution error: " . $this->sanitizeDbError($conn->error));
+                                }
+                                $statementsRun++;
+                            }
+                            $lastCompletedOffset = $lineStartOffset + $i + 1;
+                            if ((microtime(true) - $startTime) >= $budgetSeconds) {
+                                $yielded = true;
+                                break 2;
+                            }
+                        } else {
+                            $currentStmt .= $ch;
+                        }
+                    }
+                }
+            }
+
+            if (!$yielded && feof($fp)) {
+                // Execute trailing statement if present
+                $stmtToExecute = trim($currentStmt);
+                if ($stmtToExecute !== '' && !preg_match('/^-- WBM_TABLE_CREATION_END/i', $stmtToExecute)) {
+                    $res = $conn->query($stmtToExecute);
+                    if (!$res && $conn->errno) {
+                        throw new \RuntimeException("SQL execution error: " . $this->sanitizeDbError($conn->error));
+                    }
+                    $statementsRun++;
+                }
+                $lastCompletedOffset = ftell($fp);
+                $done = true;
+            }
+
+            $currentOffset = $lastCompletedOffset;
+        } finally {
+            $conn->query("SET FOREIGN_KEY_CHECKS=1");
+            $conn->close();
+            fclose($fp);
+        }
+
+        $state['db_sql_offset'] = $currentOffset;
+        $state['db_statements'] = $statementsRun;
+
+        $pct = ($fileSize > 0) ? min(100, round(($currentOffset / $fileSize) * 100)) : 100;
+        $overallProgress = 10 + round($pct * 0.4); // 10% to 50%
+
+        if ($done) {
+            $this->logInstaller('INFO', "Database import completed ({$statementsRun} statements executed).");
+            echo json_encode([
+                'success'    => true,
+                'phase'      => 'import_db',
+                'done'       => true,
+                'next_phase' => 'extract_files',
+                'progress'   => 50,
+                'message'    => "Database import complete ({$statementsRun} statements executed). Starting file extraction...",
+            ]);
+        } else {
+            $this->logInstaller('INFO', "Database import slice progress: {$pct}% ({$statementsRun} statements).");
+            echo json_encode([
+                'success'    => true,
+                'phase'      => 'import_db',
+                'done'       => false,
+                'next_phase' => 'import_db',
+                'progress'   => $overallProgress,
+                'message'    => "Importing database ({$pct}% processed, {$statementsRun} statements)...",
+            ]);
+        }
+    }
+
+    /**
+     * Phase: Standalone file extraction with path traversal validation.
+     */
+    private function deployExtractFiles(string $zipPath)
+    {
+        $state = &$_SESSION['wbm_deploy_state'];
+        $zip = new ZipArchive();
+        if ($zip->open($zipPath, ZipArchive::RDONLY) !== true) {
+            throw new \RuntimeException("Failed to open backup ZIP archive for file extraction.");
+        }
+
+        $manifest = $state['manifest'] ?? null;
+        $entries = $manifest['entries'] ?? [];
+        $totalEntries = count($entries);
+
+        $cursor = (int) ($state['file_cursor'] ?? 0);
+        $extractedCount = (int) ($state['files_extracted'] ?? 0);
+
+        $startTime = microtime(true);
+        $batchLimit = 150; // Extract in bounded batches
+        $processedThisSlice = 0;
+
+        $targetBase = realpath(WBM_TARGET_DIR);
+        if (!$targetBase) {
+            $targetBase = WBM_TARGET_DIR;
+        }
+
+        while ($cursor < $totalEntries && $processedThisSlice < $batchLimit && (microtime(true) - $startTime) < 5.0) {
+            $entry = $entries[$cursor];
+            $cursor++;
+            $processedThisSlice++;
+
+            $relPath = $entry['name'] ?? '';
+            if ($relPath === '' || $relPath === 'manifest.json' || $relPath === 'database.sql') {
+                continue;
+            }
+
+            // Path Traversal Defenses: reject ../, absolute, Windows drives, null bytes
+            if (
+                strpos($relPath, '..') !== false ||
+                strpos($relPath, "\0") !== false ||
+                preg_match('/^[a-zA-Z]:/', $relPath) ||
+                strpos($relPath, '/') === 0 ||
+                strpos($relPath, '\\') === 0
+            ) {
+                continue; // Skip dangerous entries
+            }
+
+            $destFilePath = $targetBase . DIRECTORY_SEPARATOR . str_replace(['/', '\\'], DIRECTORY_SEPARATOR, $relPath);
+
+            $isDir = (substr($relPath, -1) === '/' || substr($relPath, -1) === '\\');
+            if ($isDir) {
+                if (!file_exists($destFilePath)) {
+                    @mkdir($destFilePath, 0755, true);
+                }
+                continue;
+            }
+
+            // Symlink defenses: reject if destination is or parent is a symlink
+            if (is_link($destFilePath)) {
+                @unlink($destFilePath);
+                throw new \RuntimeException("Security violation: destination file `{$relPath}` is a symbolic link.");
+            }
+
+            $destDir = dirname($destFilePath);
+            $parentCheck = $destDir;
+            while ($parentCheck && strlen($parentCheck) >= strlen($targetBase)) {
+                if (is_link($parentCheck)) {
+                    throw new \RuntimeException("Security violation: destination directory contains a symbolic link: `{$parentCheck}`.");
+                }
+                $parentCheck = dirname($parentCheck);
+            }
+
+            if (!file_exists($destDir)) {
+                @mkdir($destDir, 0755, true);
+            }
+
+            // Check if archive entry exists in ZIP
+            $entryIdx = $zip->locateName($relPath);
+            if ($entryIdx === false) {
+                throw new \RuntimeException("Missing archive entry expected from manifest: `{$relPath}`.");
+            }
+
+            // Reject if archive entry is a symbolic link
+            $opsys = 0;
+            $attr = 0;
+            if (method_exists($zip, 'getExternalAttributesIndex')) {
+                $zip->getExternalAttributesIndex($entryIdx, $opsys, $attr);
+                if ((($attr >> 16) & 0170000) === 0120000) {
+                    throw new \RuntimeException("Security violation: rejected symbolic link entry `{$relPath}`.");
+                }
+            }
+
+            // Check manifest SHA-256 requirement
+            $expectedHash = $entry['sha256'] ?? '';
+            if (empty($expectedHash) || !preg_match('/^[a-f0-9]{64}$/i', $expectedHash)) {
+                throw new \RuntimeException("Manifest entry `{$relPath}` is missing a valid SHA-256 checksum.");
+            }
+
+            // Stream extract from zip to a staging temporary file to ensure no unverified file is written to live destination
+            $stream = $zip->getStream($relPath);
+            if (!$stream) {
+                throw new \RuntimeException("Cannot open stream for archive entry `{$relPath}`.");
+            }
+
+            $tmpDest = $destFilePath . '.wbm_tmp_' . bin2hex(random_bytes(4));
+            $outFp = @fopen($tmpDest, 'wb');
+            if (!$outFp) {
+                fclose($stream);
+                throw new \RuntimeException("Cannot open destination path for writing: `{$relPath}`.");
+            }
+
+            $hashCtx = hash_init('sha256');
+            while (!feof($stream)) {
+                $chunk = fread($stream, 65536);
+                if ($chunk !== false && strlen($chunk) > 0) {
+                    fwrite($outFp, $chunk);
+                    hash_update($hashCtx, $chunk);
+                }
+            }
+            fclose($outFp);
+            fclose($stream);
+
+            $actualHash = hash_final($hashCtx);
+            if ($actualHash !== strtolower($expectedHash)) {
+                @unlink($tmpDest);
+                throw new \RuntimeException("Integrity failure: checksum mismatch for `{$relPath}`. Expected {$expectedHash}, computed {$actualHash}.");
+            }
+
+            // Integrity verified - atomically move verified file to live destination
+            if (file_exists($destFilePath)) {
+                @unlink($destFilePath);
+            }
+            if (!@rename($tmpDest, $destFilePath)) {
+                @copy($tmpDest, $destFilePath);
+                @unlink($tmpDest);
+            }
+            $extractedCount++;
+        }
+
+        $zip->close();
+
+        $state['file_cursor'] = $cursor;
+        $state['files_extracted'] = $extractedCount;
+
+        $isDone = ($cursor >= $totalEntries);
+        $pct = ($totalEntries > 0) ? min(100, round(($cursor / $totalEntries) * 100)) : 100;
+        $overallProgress = 50 + round($pct * 0.4); // 50% to 90%
+
+        if ($isDone) {
+            $this->logInstaller('INFO', "File extraction completed ({$extractedCount} files deployed).");
+            echo json_encode([
+                'success'    => true,
+                'phase'      => 'extract_files',
+                'done'       => true,
+                'next_phase' => 'search_replace',
+                'progress'   => 90,
+                'message'    => "File extraction complete ({$extractedCount} files deployed). Proceeding to database search & replace...",
+            ]);
+        } else {
+            $this->logInstaller('INFO', "File extraction slice progress: {$pct}% ({$cursor}/{$totalEntries} entries).");
+            echo json_encode([
+                'success'    => true,
+                'phase'      => 'extract_files',
+                'done'       => false,
+                'next_phase' => 'extract_files',
+                'progress'   => $overallProgress,
+                'message'    => "Extracting files ({$cursor} of {$totalEntries} entries, {$pct}%)...",
+            ]);
+        }
+    }
+
+    /**
+     * Phase: Generate or update wp-config.php with destination parameters and fresh salts.
+     */
+    private function deployConfigureWp()
+    {
+        $state = &$_SESSION['wbm_deploy_state'];
+        $creds = $state['db_creds'];
+        $wpConfigPath = WBM_TARGET_DIR . DIRECTORY_SEPARATOR . 'wp-config.php';
+
+        $host = $creds['host'];
+        $user = $creds['user'];
+        $pass = $creds['pass'];
+        $name = $creds['name'];
+        $prefix = $creds['prefix'];
+
+        // Generate fresh cryptographically secure authentication keys & salts
+        $salts = [
+            'AUTH_KEY'         => bin2hex(random_bytes(32)),
+            'SECURE_AUTH_KEY'  => bin2hex(random_bytes(32)),
+            'LOGGED_IN_KEY'    => bin2hex(random_bytes(32)),
+            'NONCE_KEY'        => bin2hex(random_bytes(32)),
+            'AUTH_SALT'        => bin2hex(random_bytes(32)),
+            'SECURE_AUTH_SALT' => bin2hex(random_bytes(32)),
+            'LOGGED_IN_SALT'   => bin2hex(random_bytes(32)),
+            'NONCE_SALT'       => bin2hex(random_bytes(32)),
+        ];
+
+        if (file_exists($wpConfigPath)) {
+            $content = file_get_contents($wpConfigPath);
+
+            // Replace database constants safely
+            $content = preg_replace("/define\s*\(\s*['\"]DB_NAME['\"]\s*,\s*['\"].*?['\"]\s*\);/", "define( 'DB_NAME', " . var_export($name, true) . " );", $content);
+            $content = preg_replace("/define\s*\(\s*['\"]DB_USER['\"]\s*,\s*['\"].*?['\"]\s*\);/", "define( 'DB_USER', " . var_export($user, true) . " );", $content);
+            $content = preg_replace("/define\s*\(\s*['\"]DB_PASSWORD['\"]\s*,\s*['\"].*?['\"]\s*\);/", "define( 'DB_PASSWORD', " . var_export($pass, true) . " );", $content);
+            $content = preg_replace("/define\s*\(\s*['\"]DB_HOST['\"]\s*,\s*['\"].*?['\"]\s*\);/", "define( 'DB_HOST', " . var_export($host, true) . " );", $content);
+
+            // Replace table prefix
+            $content = preg_replace('/\$table_prefix\s*=\s*[\'"].*?[\'"]\s*;/', '$table_prefix = ' . var_export($prefix, true) . ';', $content);
+
+            // Update auth keys/salts if defined
+            foreach ($salts as $key => $saltVal) {
+                $content = preg_replace("/define\s*\(\s*['\"]{$key}['\"]\s*,\s*['\"].*?['\"]\s*\);/", "define( '{$key}', " . var_export($saltVal, true) . " );", $content);
+            }
+
+            file_put_contents($wpConfigPath, $content, LOCK_EX);
+        } else {
+            // Generate clean standard wp-config.php
+            $newConfig = "<?php\n/**\n * WordPress Base Configuration generated by WP Backup & Migrator Standalone Installer\n */\n\n";
+            $newConfig .= "define( 'DB_NAME', " . var_export($name, true) . " );\n";
+            $newConfig .= "define( 'DB_USER', " . var_export($user, true) . " );\n";
+            $newConfig .= "define( 'DB_PASSWORD', " . var_export($pass, true) . " );\n";
+            $newConfig .= "define( 'DB_HOST', " . var_export($host, true) . " );\n";
+            $newConfig .= "define( 'DB_CHARSET', 'utf8mb4' );\n";
+            $newConfig .= "define( 'DB_COLLATE', '' );\n\n";
+
+            foreach ($salts as $key => $saltVal) {
+                $newConfig .= "define( '{$key}', " . var_export($saltVal, true) . " );\n";
+            }
+            $newConfig .= "\n\$table_prefix = " . var_export($prefix, true) . ";\n\n";
+            $newConfig .= "define( 'WP_DEBUG', false );\n\n";
+            $newConfig .= "if ( ! defined( 'ABSPATH' ) ) {\n\tdefine( 'ABSPATH', __DIR__ . '/' );\n}\n\n";
+            $newConfig .= "require_once ABSPATH . 'wp-settings.php';\n";
+
+            file_put_contents($wpConfigPath, $newConfig, LOCK_EX);
+        }
+
+        // Update or generate .htaccess for destination subpath
+        $destUrl = (string) ($state['dest_url'] ?? '');
+        $destPath = parse_url($destUrl, PHP_URL_PATH);
+        $baseDir = '/' . trim((string)$destPath, '/') . '/';
+        if ($baseDir === '//') {
+            $baseDir = '/';
+        }
+
+        $htaccessPath = WBM_TARGET_DIR . DIRECTORY_SEPARATOR . '.htaccess';
+        $htaccessContent = "# BEGIN WordPress\n"
+            . "<IfModule mod_rewrite.c>\n"
+            . "RewriteEngine On\n"
+            . "RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\n"
+            . "RewriteBase {$baseDir}\n"
+            . "RewriteRule ^index\\.php$ - [L]\n"
+            . "RewriteCond %{REQUEST_FILENAME} !-f\n"
+            . "RewriteCond %{REQUEST_FILENAME} !-d\n"
+            . "RewriteRule . {$baseDir}index.php [L]\n"
+            . "</IfModule>\n"
+            . "# END WordPress\n";
+
+        @file_put_contents($htaccessPath, $htaccessContent, LOCK_EX);
+
+        // Ensure permalink_structure in database does not retain placeholder escapes
+        try {
+            $conn = @new \mysqli($host, $user, $pass, $name);
+            if (!$conn->connect_errno) {
+                $optRes = $conn->query("SELECT `option_value` FROM `{$prefix}options` WHERE `option_name` = 'permalink_structure'");
+                if ($optRes && ($row = $optRes->fetch_assoc())) {
+                    $currentPermalinks = $row['option_value'];
+                    if (strpos($currentPermalinks, '{1b3bb90fce1384b6fab012b9de236c724d04a84f00cd8210159e9b49534b1bee}') !== false) {
+                        $cleanedPermalinks = str_replace('{1b3bb90fce1384b6fab012b9de236c724d04a84f00cd8210159e9b49534b1bee}', '%', $currentPermalinks);
+                        $escPerm = $conn->real_escape_string($cleanedPermalinks);
+                        $conn->query("UPDATE `{$prefix}options` SET `option_value` = '{$escPerm}' WHERE `option_name` = 'permalink_structure'");
+                    }
+                }
+                $conn->close();
+            }
+        } catch (\Throwable $ignored) {
+            // Non-critical option update
+        }
+
+        $this->logInstaller('INFO', 'wp-config.php generated/updated with fresh authentication salts.');
+
+        echo json_encode([
+            'success'    => true,
+            'phase'      => 'configure_wp',
+            'done'       => true,
+            'next_phase' => 'verify_migration',
+            'progress'   => 96,
+            'message'    => 'WordPress configuration generated with fresh authentication salts. Running migration verification checks...',
+        ]);
+    }
+
+    /**
+     * Phase: Standalone Serialization-Safe Search & Replace in destination MySQL database.
+     */
+    private function deploySearchReplace()
+    {
+        $state = &$_SESSION['wbm_deploy_state'];
+        $creds = $state['db_creds'] ?? null;
+        if (!$creds) {
+            throw new \RuntimeException("Database credentials missing from deployment session.");
+        }
+
+        $sourceUrl  = trim((string) ($state['source_url'] ?? ($_POST['source_url'] ?? '')));
+        $destUrl    = trim((string) ($state['dest_url'] ?? ($_POST['dest_url'] ?? '')));
+        $sourcePath = trim((string) ($state['source_path'] ?? ($_POST['source_path'] ?? '')));
+        $destPath   = trim((string) ($state['dest_path'] ?? ($_POST['dest_path'] ?? WBM_TARGET_DIR)));
+
+        $rawPairs = [];
+        if (!empty($sourceUrl) && !empty($destUrl) && rtrim($sourceUrl, '/') !== rtrim($destUrl, '/')) {
+            $rawPairs[$sourceUrl] = $destUrl;
+        }
+        if (!empty($sourcePath) && !empty($destPath) && rtrim($sourcePath, '/\\') !== rtrim($destPath, '/\\')) {
+            $rawPairs[$sourcePath] = $destPath;
+        }
+
+        // If no pairs require replacement, skip straight to configure_wp
+        if (empty($rawPairs)) {
+            echo json_encode([
+                'success'    => true,
+                'phase'      => 'search_replace',
+                'done'       => true,
+                'next_phase' => 'configure_wp',
+                'progress'   => 94,
+                'message'    => 'No URL or path replacements required. Proceeding to WordPress configuration...',
+            ]);
+            return;
+        }
+
+        $normalizedPairs = $this->normalizePairs($rawPairs);
+
+        $host = $creds['host'];
+        $user = $creds['user'];
+        $pass = $creds['pass'];
+        $name = $creds['name'];
+        $prefix = $creds['prefix'] ?? 'wp_';
+
+        $port = 3306;
+        $socket = null;
+        if (strpos($host, ':') !== false) {
+            list($host, $portOrSocket) = explode(':', $host, 2);
+            if (is_numeric($portOrSocket)) {
+                $port = (int) $portOrSocket;
+            } else {
+                $socket = $portOrSocket;
+            }
+        }
+
+        mysqli_report(MYSQLI_REPORT_OFF);
+        $conn = @new \mysqli($host, $user, $pass, $name, $port, $socket);
+        if ($conn->connect_errno) {
+            throw new \RuntimeException("Database connection failed during search & replace: " . $this->sanitizeDbError($conn->connect_error));
+        }
+
+        $srState = $state['sr_state'] ?? [];
+        $result = $this->runStandaloneSearchReplaceSlice($conn, $normalizedPairs, $srState, $prefix, 4.5);
+        $conn->close();
+
+        if (!$result['success']) {
+            throw new \RuntimeException("Search and replace failed: " . ($result['error'] ?? 'Unknown error'));
+        }
+
+        $state['sr_state'] = $result['state'];
+
+        if ($result['done']) {
+            $updated = (int) $result['rows_updated'];
+            $cells   = (int) $result['cells_replaced'];
+            $this->logInstaller('INFO', "Search & replace completed ({$updated} rows updated, {$cells} cells replaced).");
+            echo json_encode([
+                'success'    => true,
+                'phase'      => 'search_replace',
+                'done'       => true,
+                'next_phase' => 'configure_wp',
+                'progress'   => 95,
+                'message'    => "Search & replace complete ({$updated} rows updated, {$cells} cells replaced). Generating WordPress configuration...",
+                'stats'      => $result,
+            ]);
+        } else {
+            $progress = 90 + round(($result['progress'] ?? 0) * 0.05); // 90% to 95%
+            echo json_encode([
+                'success'    => true,
+                'phase'      => 'search_replace',
+                'done'       => false,
+                'next_phase' => 'search_replace',
+                'progress'   => $progress,
+                'message'    => "Processing search & replace in table {$result['current_table']} ({$result['tables_processed']} of {$result['total_tables']} tables)...",
+                'stats'      => $result,
+            ]);
+        }
+    }
+
+    /**
+     * Phase: Run migration verification checks.
+     */
+    private function deployVerifyMigration()
+    {
+        $state = &$_SESSION['wbm_deploy_state'];
+        $creds = $state['db_creds'] ?? null;
+        if (!$creds) {
+            throw new \RuntimeException("Database credentials missing from deployment session.");
+        }
+
+        $host = $creds['host'];
+        $user = $creds['user'];
+        $pass = $creds['pass'];
+        $name = $creds['name'];
+        $prefix = $creds['prefix'] ?? 'wp_';
+
+        $port = 3306;
+        $socket = null;
+        if (strpos($host, ':') !== false) {
+            list($host, $portOrSocket) = explode(':', $host, 2);
+            if (is_numeric($portOrSocket)) {
+                $port = (int) $portOrSocket;
+            } else {
+                $socket = $portOrSocket;
+            }
+        }
+
+        mysqli_report(MYSQLI_REPORT_OFF);
+        $conn = @new \mysqli($host, $user, $pass, $name, $port, $socket);
+        if ($conn->connect_errno) {
+            throw new \RuntimeException("Database connection failed during verification: " . $this->sanitizeDbError($conn->connect_error));
+        }
+
+        $destUrl = trim((string) ($state['dest_url'] ?? ''));
+        $sourceUrl = trim((string) ($state['source_url'] ?? ''));
+        $sourcePath = trim((string) ($state['source_path'] ?? ''));
+
+        $report = $this->runVerificationChecks($conn, WBM_TARGET_DIR, [
+            'destination_url' => $destUrl,
+            'source_url'      => $sourceUrl,
+            'source_path'     => $sourcePath,
+            'table_prefix'    => $prefix,
+        ]);
+
+        $conn->close();
+
+        $state['verification'] = $report;
+        $this->logInstaller('INFO', "Migration verification completed ({$report['summary']['passed']} passed, {$report['summary']['failed']} failed).");
+
+        echo json_encode([
+            'success'      => true,
+            'phase'        => 'verify_migration',
+            'done'         => true,
+            'next_phase'   => 'cleanup',
+            'progress'     => 100,
+            'message'      => "Migration verification complete. {$report['summary']['passed']} checks passed.",
+            'verification' => $report,
+        ]);
+    }
+
+    /**
+     * Action: Migration Preview (AJAX endpoint).
+     */
+    private function actionMigrationPreview()
+    {
+        $state = $_SESSION['wbm_deploy_state'] ?? [];
+        $creds = $state['db_creds'] ?? [
+            'host'   => trim((string) ($_POST['db_host'] ?? 'localhost')),
+            'user'   => trim((string) ($_POST['db_user'] ?? '')),
+            'pass'   => (string) ($_POST['db_pass'] ?? ''),
+            'name'   => trim((string) ($_POST['db_name'] ?? '')),
+            'prefix' => trim((string) ($_POST['db_prefix'] ?? 'wp_')),
+        ];
+
+        $sourceUrl  = trim((string) ($_POST['source_url'] ?? ''));
+        $destUrl    = trim((string) ($_POST['dest_url'] ?? ''));
+        $sourcePath = trim((string) ($_POST['source_path'] ?? ''));
+        $destPath   = trim((string) ($_POST['dest_path'] ?? WBM_TARGET_DIR));
+
+        $rawPairs = [];
+        if (!empty($sourceUrl) && !empty($destUrl) && rtrim($sourceUrl, '/') !== rtrim($destUrl, '/')) {
+            $rawPairs[$sourceUrl] = $destUrl;
+        }
+        if (!empty($sourcePath) && !empty($destPath) && rtrim($sourcePath, '/\\') !== rtrim($destPath, '/\\')) {
+            $rawPairs[$sourcePath] = $destPath;
+        }
+
+        $normalizedPairs = $this->normalizePairs($rawPairs);
+
+        // Connect to database
+        $host = $creds['host'];
+        $user = $creds['user'];
+        $pass = $creds['pass'];
+        $name = $creds['name'];
+
+        $port = 3306;
+        $socket = null;
+        if (strpos($host, ':') !== false) {
+            list($host, $portOrSocket) = explode(':', $host, 2);
+            if (is_numeric($portOrSocket)) $port = (int) $portOrSocket;
+            else $socket = $portOrSocket;
+        }
+
+        mysqli_report(MYSQLI_REPORT_OFF);
+        $conn = @new \mysqli($host, $user, $pass, $name, $port, $socket);
+        if ($conn->connect_errno) {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'error' => "Database connection failed: " . $this->sanitizeDbError($conn->connect_error)]);
+            return;
+        }
+
+        $tRes = $conn->query("SHOW TABLES");
+        $tables = [];
+        if ($tRes) {
+            while ($row = $tRes->fetch_row()) {
+                if (strpos($row[0], 'wbm_') === false) {
+                    $tables[] = $row[0];
+                }
+            }
+            $tRes->free();
+        }
+
+        $matchingTables = [];
+        $totalMatches = 0;
+        $primaryKeys = array_slice(array_keys($normalizedPairs), 0, 4);
+
+        foreach ($tables as $tbl) {
+            $cRes = $conn->query("SHOW FULL COLUMNS FROM `{$tbl}`");
+            $textCols = [];
+            if ($cRes) {
+                while ($c = $cRes->fetch_assoc()) {
+                    $type = strtolower($c['Type']);
+                    if (strpos($type, 'char') !== false || strpos($type, 'text') !== false) {
+                        $textCols[] = $c['Field'];
+                    }
+                }
+                $cRes->free();
+            }
+
+            if (empty($textCols) || empty($primaryKeys)) continue;
+
+            $colWheres = [];
+            foreach ($textCols as $col) {
+                $kw = [];
+                foreach ($primaryKeys as $key) {
+                    $kw[] = "`{$col}` LIKE '%" . $conn->real_escape_string($key) . "%'";
+                }
+                $colWheres[] = '(' . implode(' OR ', $kw) . ')';
+            }
+
+            $wSql = implode(' OR ', $colWheres);
+            $cntRes = $conn->query("SELECT COUNT(*) FROM `{$tbl}` WHERE {$wSql}");
+            $cnt = ($cntRes && ($r = $cntRes->fetch_row())) ? (int)$r[0] : 0;
+            if ($cntRes) $cntRes->free();
+
+            if ($cnt > 0) {
+                $matchingTables[$tbl] = ['matches' => $cnt, 'columns' => $textCols];
+                $totalMatches += $cnt;
+            }
+        }
+
+        $conn->close();
+
+        echo json_encode([
+            'success'         => true,
+            'tables_count'    => count($tables),
+            'matching_tables' => $matchingTables,
+            'total_matches'   => $totalMatches,
+            'pairs'           => $normalizedPairs,
+        ]);
+    }
+
+    /**
+     * Action: Migration Verification (AJAX endpoint).
+     */
+    private function actionMigrationVerify()
+    {
+        $state = $_SESSION['wbm_deploy_state'] ?? [];
+        $creds = $state['db_creds'] ?? [
+            'host'   => trim((string) ($_POST['db_host'] ?? 'localhost')),
+            'user'   => trim((string) ($_POST['db_user'] ?? '')),
+            'pass'   => (string) ($_POST['db_pass'] ?? ''),
+            'name'   => trim((string) ($_POST['db_name'] ?? '')),
+            'prefix' => trim((string) ($_POST['db_prefix'] ?? 'wp_')),
+        ];
+
+        $host = $creds['host'];
+        $user = $creds['user'];
+        $pass = $creds['pass'];
+        $name = $creds['name'];
+        $prefix = $creds['prefix'] ?? 'wp_';
+
+        $port = 3306;
+        $socket = null;
+        if (strpos($host, ':') !== false) {
+            list($host, $portOrSocket) = explode(':', $host, 2);
+            if (is_numeric($portOrSocket)) $port = (int) $portOrSocket;
+            else $socket = $portOrSocket;
+        }
+
+        mysqli_report(MYSQLI_REPORT_OFF);
+        $conn = @new \mysqli($host, $user, $pass, $name, $port, $socket);
+        if ($conn->connect_errno) {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'error' => "Database connection failed: " . $this->sanitizeDbError($conn->connect_error)]);
+            return;
+        }
+
+        $destUrl    = trim((string) ($_POST['dest_url'] ?? ($state['dest_url'] ?? '')));
+        $sourceUrl  = trim((string) ($_POST['source_url'] ?? ($state['source_url'] ?? '')));
+        $sourcePath = trim((string) ($_POST['source_path'] ?? ($state['source_path'] ?? '')));
+
+        $report = $this->runVerificationChecks($conn, WBM_TARGET_DIR, [
+            'destination_url' => $destUrl,
+            'source_url'      => $sourceUrl,
+            'source_path'     => $sourcePath,
+            'table_prefix'    => $prefix,
+        ]);
+
+        $conn->close();
+
+        echo json_encode([
+            'success'      => true,
+            'verification' => $report,
+        ]);
+    }
+
+    /**
+     * Sliced standalone search and replace execution.
+     */
+    private function runStandaloneSearchReplaceSlice(\mysqli $conn, array $normalizedPairs, array $state, string $prefix, float $timeBudget = 4.5): array
+    {
+        $startTime = microtime(true);
+
+        if (!isset($state['tables']) || !is_array($state['tables'])) {
+            $tables = [];
+            $res = $conn->query("SHOW TABLES");
+            if ($res) {
+                while ($row = $res->fetch_array()) {
+                    $tbl = $row[0];
+                    if (strpos($tbl, 'wbm_') === false && strpos($tbl, 'wbm_probe_') === false) {
+                        $tables[] = $tbl;
+                    }
+                }
+                $res->free();
+            }
+            $state['tables']           = $tables;
+            $state['table_index']      = 0;
+            $state['last_pk']          = 0;
+            $state['offset']           = 0;
+            $state['tables_processed'] = 0;
+            $state['rows_examined']    = 0;
+            $state['rows_updated']     = 0;
+            $state['cells_replaced']   = 0;
+        }
+
+        $tables          = $state['tables'];
+        $totalTables     = count($tables);
+        $tableIndex      = (int) ($state['table_index'] ?? 0);
+        $lastPk          = $state['last_pk'] ?? 0;
+        $offset          = (int) ($state['offset'] ?? 0);
+        $tablesProcessed = (int) ($state['tables_processed'] ?? 0);
+        $rowsExamined    = (int) ($state['rows_examined'] ?? 0);
+        $rowsUpdated     = (int) ($state['rows_updated'] ?? 0);
+        $cellsReplaced   = (int) ($state['cells_replaced'] ?? 0);
+
+        $chunkSize = 250;
+
+        while ($tableIndex < $totalTables && (microtime(true) - $startTime) < $timeBudget) {
+            $table = $tables[$tableIndex];
+            $cleanTable = preg_replace('/[^a-zA-Z0-9_$]/', '', $table);
+
+            $colRes = $conn->query("SHOW FULL COLUMNS FROM `{$cleanTable}`");
+            $textCols = [];
+            $pk = null;
+            if ($colRes) {
+                while ($col = $colRes->fetch_assoc()) {
+                    $field = $col['Field'];
+                    $type = strtolower($col['Type']);
+                    if ($col['Key'] === 'PRI' && $pk === null) {
+                        $pk = $field;
+                    }
+                    if (strpos($type, 'char') !== false || strpos($type, 'text') !== false) {
+                        $textCols[] = $field;
+                    }
+                }
+                $colRes->free();
+            }
+
+            if (empty($textCols)) {
+                $tableIndex++;
+                $tablesProcessed++;
+                $lastPk = 0;
+                $offset = 0;
+                continue;
+            }
+
+            if (!empty($pk)) {
+                $cleanPk = preg_replace('/[^a-zA-Z0-9_$]/', '', $pk);
+                $escapedPk = is_numeric($lastPk) ? (int)$lastPk : "'" . $conn->real_escape_string((string)$lastPk) . "'";
+                $query = "SELECT * FROM `{$cleanTable}` WHERE `{$cleanPk}` > {$escapedPk} ORDER BY `{$cleanPk}` ASC LIMIT {$chunkSize}";
+            } else {
+                $query = "SELECT * FROM `{$cleanTable}` LIMIT {$chunkSize} OFFSET {$offset}";
+            }
+
+            $rowsRes = $conn->query($query);
+            $rows = [];
+            if ($rowsRes) {
+                while ($r = $rowsRes->fetch_assoc()) {
+                    $rows[] = $r;
+                }
+                $rowsRes->free();
+            }
+
+            if (empty($rows)) {
+                $tableIndex++;
+                $tablesProcessed++;
+                $lastPk = 0;
+                $offset = 0;
+                continue;
+            }
+
+            foreach ($rows as $row) {
+                $rowsExamined++;
+                $updates = [];
+
+                foreach ($textCols as $col) {
+                    if (!isset($row[$col]) || null === $row[$col]) continue;
+                    $orig = $row[$col];
+                    $newVal = $this->replaceSerializationSafe($orig, $normalizedPairs);
+                    if ($newVal !== $orig) {
+                        $updates[$col] = $newVal;
+                        $cellsReplaced++;
+                    }
+                }
+
+                if (!empty($updates)) {
+                    $setParts = [];
+                    foreach ($updates as $col => $val) {
+                        $cleanCol = preg_replace('/[^a-zA-Z0-9_$]/', '', $col);
+                        $escapedVal = "'" . $conn->real_escape_string($val) . "'";
+                        $setParts[] = "`{$cleanCol}` = {$escapedVal}";
+                    }
+                    $setSql = implode(', ', $setParts);
+                    if (!empty($pk) && isset($row[$pk])) {
+                        $cleanPk = preg_replace('/[^a-zA-Z0-9_$]/', '', $pk);
+                        $escapedPkVal = is_numeric($row[$pk]) ? (int)$row[$pk] : "'" . $conn->real_escape_string((string)$row[$pk]) . "'";
+                        $conn->query("UPDATE `{$cleanTable}` SET {$setSql} WHERE `{$cleanPk}` = {$escapedPkVal} LIMIT 1");
+                    } else {
+                        $firstCol = array_key_first($row);
+                        $cleanFirst = preg_replace('/[^a-zA-Z0-9_$]/', '', $firstCol);
+                        $escapedFirst = "'" . $conn->real_escape_string((string)$row[$firstCol]) . "'";
+                        $conn->query("UPDATE `{$cleanTable}` SET {$setSql} WHERE `{$cleanFirst}` = {$escapedFirst} LIMIT 1");
+                    }
+                    $rowsUpdated++;
+                }
+
+                if (!empty($pk) && isset($row[$pk])) {
+                    $lastPk = $row[$pk];
+                }
+                $offset++;
+            }
+        }
+
+        $isDone = ($tableIndex >= $totalTables);
+        $progress = ($totalTables > 0) ? min(100, round(($tableIndex / $totalTables) * 100)) : 100;
+        if ($isDone) $progress = 100;
+
+        $state['table_index']      = $tableIndex;
+        $state['last_pk']          = $lastPk;
+        $state['offset']           = $offset;
+        $state['tables_processed'] = $tablesProcessed;
+        $state['rows_examined']    = $rowsExamined;
+        $state['rows_updated']     = $rowsUpdated;
+        $state['cells_replaced']   = $cellsReplaced;
+
+        $currentTable = ($tableIndex < $totalTables) ? $tables[$tableIndex] : 'Completed';
+
+        return [
+            'success'          => true,
+            'done'             => $isDone,
+            'progress'         => $progress,
+            'current_table'    => $currentTable,
+            'tables_processed' => $tablesProcessed,
+            'total_tables'     => $totalTables,
+            'rows_examined'    => $rowsExamined,
+            'rows_updated'     => $rowsUpdated,
+            'cells_replaced'   => $cellsReplaced,
+            'state'            => $state,
+        ];
+    }
+
+    /**
+     * Standalone post-migration verification checks.
+     */
+    private function runVerificationChecks(\mysqli $conn, string $baseDir, array $options): array
+    {
+        $prefix = preg_replace('/[^a-zA-Z0-9_$]/', '', $options['table_prefix'] ?? 'wp_');
+        $destUrl = !empty($options['destination_url']) ? rtrim($options['destination_url'], '/') : null;
+        $sourceUrl = !empty($options['source_url']) ? rtrim($options['source_url'], '/') : null;
+        $sourcePath = !empty($options['source_path']) ? rtrim($options['source_path'], '/\\') : null;
+
+        $checks = [];
+
+        // 1. DB Connectivity
+        $verRes = $conn->query("SELECT VERSION()");
+        if ($verRes && ($r = $verRes->fetch_row())) {
+            $checks[] = [
+                'id' => 'db_connectivity',
+                'name' => 'Database Connectivity',
+                'status' => 'pass',
+                'message' => "Database connected successfully (MySQL {$r[0]}).",
+            ];
+            $verRes->free();
+        } else {
+            $checks[] = [
+                'id' => 'db_connectivity',
+                'name' => 'Database Connectivity',
+                'status' => 'fail',
+                'message' => 'Could not query MySQL database version.',
+            ];
+        }
+
+        // 2. Required Core Tables
+        $requiredBase = ['options', 'posts', 'postmeta', 'users', 'usermeta', 'comments', 'commentmeta', 'terms', 'term_taxonomy', 'term_relationships'];
+        $existingTables = [];
+        $tRes = $conn->query("SHOW TABLES");
+        if ($tRes) {
+            while ($row = $tRes->fetch_row()) {
+                $existingTables[] = $row[0];
+            }
+            $tRes->free();
+        }
+
+        $missing = [];
+        foreach ($requiredBase as $b) {
+            if (!in_array($prefix . $b, $existingTables, true)) {
+                $missing[] = $prefix . $b;
+            }
+        }
+        if (empty($missing)) {
+            $checks[] = [
+                'id' => 'required_tables',
+                'name' => 'WordPress Core Database Tables',
+                'status' => 'pass',
+                'message' => "All " . count($requiredBase) . " core WordPress database tables verified.",
+            ];
+        } else {
+            $checks[] = [
+                'id' => 'required_tables',
+                'name' => 'WordPress Core Database Tables',
+                'status' => 'fail',
+                'message' => "Missing required core WordPress tables: " . implode(', ', $missing),
+            ];
+        }
+
+        // 3. URL Consistency
+        $siteUrlRes = $conn->query("SELECT `option_value` FROM `{$prefix}options` WHERE `option_name` = 'siteurl' LIMIT 1");
+        $siteUrl = ($siteUrlRes && ($r = $siteUrlRes->fetch_row())) ? $r[0] : null;
+        if ($siteUrlRes) $siteUrlRes->free();
+
+        $homeUrlRes = $conn->query("SELECT `option_value` FROM `{$prefix}options` WHERE `option_name` = 'home' LIMIT 1");
+        $homeUrl = ($homeUrlRes && ($r = $homeUrlRes->fetch_row())) ? $r[0] : null;
+        if ($homeUrlRes) $homeUrlRes->free();
+
+        if ($destUrl && $siteUrl) {
+            $siteUrlClean = rtrim($siteUrl, '/');
+            $expectedClean = rtrim($destUrl, '/');
+            if ($siteUrlClean === $expectedClean) {
+                $checks[] = [
+                    'id' => 'url_consistency',
+                    'name' => 'Site URL & Home Consistency',
+                    'status' => 'pass',
+                    'message' => "Destination URL matches target URL ({$expectedClean}).",
+                    'details' => ['siteurl' => $siteUrl, 'home' => $homeUrl],
+                ];
+            } else {
+                $checks[] = [
+                    'id' => 'url_consistency',
+                    'name' => 'Site URL & Home Consistency',
+                    'status' => 'warning',
+                    'message' => "Database siteurl ({$siteUrlClean}) does not match expected target ({$expectedClean}).",
+                    'details' => ['siteurl' => $siteUrl, 'home' => $homeUrl, 'expected' => $destUrl],
+                ];
+            }
+        } else {
+            $checks[] = [
+                'id' => 'url_consistency',
+                'name' => 'Site URL & Home Consistency',
+                'status' => $siteUrl ? 'pass' : 'fail',
+                'message' => $siteUrl ? "Database URLs: siteurl={$siteUrl}, home={$homeUrl}." : "siteurl option missing in `{$prefix}options`.",
+            ];
+        }
+
+        // 4. Remaining references
+        $warnings = [];
+        if ($sourceUrl) {
+            $escUrl = $conn->real_escape_string($sourceUrl);
+            $optRes = $conn->query("SELECT COUNT(*) FROM `{$prefix}options` WHERE `option_value` LIKE '%{$escUrl}%'");
+            $optCnt = ($optRes && ($r = $optRes->fetch_row())) ? (int)$r[0] : 0;
+            if ($optRes) $optRes->free();
+
+            $postRes = $conn->query("SELECT COUNT(*) FROM `{$prefix}posts` WHERE `post_content` LIKE '%{$escUrl}%' OR `guid` LIKE '%{$escUrl}%'");
+            $postCnt = ($postRes && ($r = $postRes->fetch_row())) ? (int)$r[0] : 0;
+            if ($postRes) $postRes->free();
+
+            if ($optCnt > 0 || $postCnt > 0) {
+                $warnings[] = "Found {$optCnt} in options and {$postCnt} in posts still referencing old URL ({$sourceUrl}).";
+            }
+        }
+        if (!empty($warnings)) {
+            $checks[] = [
+                'id' => 'remaining_references',
+                'name' => 'Remaining Source References',
+                'status' => 'warning',
+                'message' => implode(' ', $warnings),
+            ];
+        } else {
+            $checks[] = [
+                'id' => 'remaining_references',
+                'name' => 'Remaining Source References',
+                'status' => 'pass',
+                'message' => "Zero remaining references to old source URL detected in core tables.",
+            ];
+        }
+
+        // 5. wp-config.php
+        $wpConfigPath = $baseDir . DIRECTORY_SEPARATOR . 'wp-config.php';
+        if (file_exists($wpConfigPath)) {
+            $checks[] = [
+                'id' => 'wp_config',
+                'name' => 'WordPress Configuration (wp-config.php)',
+                'status' => 'pass',
+                'message' => 'wp-config.php generated and verified.',
+            ];
+        } else {
+            $checks[] = [
+                'id' => 'wp_config',
+                'name' => 'WordPress Configuration (wp-config.php)',
+                'status' => 'fail',
+                'message' => 'wp-config.php is missing.',
+            ];
+        }
+
+        // 6. Uploads
+        $contentDir = $baseDir . DIRECTORY_SEPARATOR . 'wp-content';
+        $uploadsDir = $contentDir . DIRECTORY_SEPARATOR . 'uploads';
+        if (!file_exists($uploadsDir)) {
+            @mkdir($uploadsDir, 0755, true);
+        }
+        if (file_exists($uploadsDir) && is_writable($uploadsDir)) {
+            $checks[] = [
+                'id' => 'uploads_dir',
+                'name' => 'Uploads Directory Accessibility',
+                'status' => 'pass',
+                'message' => 'wp-content/uploads exists and is writable.',
+            ];
+        } else {
+            $checks[] = [
+                'id' => 'uploads_dir',
+                'name' => 'Uploads Directory Accessibility',
+                'status' => 'warning',
+                'message' => 'wp-content/uploads is not writable by PHP.',
+            ];
+        }
+
+        // 7. Admin user
+        $uRes = $conn->query("SELECT COUNT(*) FROM `{$prefix}users`");
+        $uCnt = ($uRes && ($r = $uRes->fetch_row())) ? (int)$r[0] : 0;
+        if ($uRes) $uRes->free();
+
+        $checks[] = [
+            'id' => 'admin_user',
+            'name' => 'User Accounts',
+            'status' => $uCnt > 0 ? 'pass' : 'warning',
+            'message' => $uCnt > 0 ? "Found {$uCnt} registered user(s)." : "Zero user accounts found in `{$prefix}users`.",
+        ];
+
+        $passed = 0; $warningsCount = 0; $failed = 0;
+        foreach ($checks as $c) {
+            if ($c['status'] === 'pass') $passed++;
+            elseif ($c['status'] === 'warning') $warningsCount++;
+            elseif ($c['status'] === 'fail') $failed++;
+        }
+
+        $overall = ($failed > 0) ? 'fail' : (($warningsCount > 0) ? 'warning' : 'pass');
+
+        return [
+            'success'        => true,
+            'overall_status' => $overall,
+            'summary'        => [
+                'total'    => count($checks),
+                'passed'   => $passed,
+                'warnings' => $warningsCount,
+                'failed'   => $failed,
+                'skipped'  => 0,
+            ],
+            'checks'         => $checks,
+        ];
+    }
+
+    /**
+     * Normalize pairs for search and replace.
+     */
+    private function normalizePairs(array $rawPairs): array
+    {
+        $normalized = [];
+        foreach ($rawPairs as $from => $to) {
+            $from = (string) $from;
+            $to   = (string) $to;
+            if ($from === '' || $from === $to) continue;
+
+            $normalized[$from] = $to;
+
+            if (preg_match('#^https?://#i', $from)) {
+                $fNo = rtrim($from, '/');
+                $tNo = rtrim($to, '/');
+                $fSlash = $fNo . '/';
+                $tSlash = $tNo . '/';
+                $normalized[$fSlash] = $tSlash;
+                $normalized[$fNo] = $tNo;
+
+                $normalized[str_replace('/', '\/', $fSlash)] = str_replace('/', '\/', $tSlash);
+                $normalized[str_replace('/', '\/', $fNo)] = str_replace('/', '\/', $tNo);
+            } elseif (strpos($from, '/') !== false || strpos($from, '\\') !== false) {
+                $uFrom = str_replace('\\', '/', $from);
+                $wFrom = str_replace('/', '\\', $from);
+
+                $normalized[$uFrom] = $to;
+                $normalized[$wFrom] = $to;
+
+                $fromUnixTrailing = rtrim($uFrom, '/') . '/';
+                $fromWinTrailing = rtrim($wFrom, '\\') . '\\';
+                $toTrailing = (strpos($to, '\\') !== false && strpos($to, '/') === false)
+                    ? (rtrim($to, '\\') . '\\')
+                    : (rtrim($to, '/') . '/');
+
+                $normalized[$fromUnixTrailing] = $toTrailing;
+                $normalized[$fromWinTrailing] = $toTrailing;
+
+                $jsonWinFrom = str_replace('\\', '\\\\', $wFrom);
+                $jsonWinTo = str_replace('\\', '\\\\', $to);
+                $normalized[$jsonWinFrom] = $jsonWinTo;
+            }
+        }
+
+        uksort($normalized, function ($a, $b) {
+            return strlen($b) <=> strlen($a);
+        });
+
+        return $normalized;
+    }
+
+    /**
+     * Recursively replace string values preserving serialized byte counts and JSON structures.
+     */
+    private function replaceSerializationSafe($data, array $pairs)
+    {
+        if (empty($pairs) || null === $data || is_bool($data) || is_int($data) || is_float($data)) {
+            return $data;
+        }
+
+        if (is_array($data)) {
+            $newArr = [];
+            foreach ($data as $k => $v) {
+                $newKey = is_string($k) ? str_replace(array_keys($pairs), array_values($pairs), $k) : $k;
+                $newArr[$newKey] = $this->replaceSerializationSafe($v, $pairs);
+            }
+            return $newArr;
+        }
+
+        if (is_object($data)) {
+            if (!($data instanceof \__PHP_Incomplete_Class)) {
+                foreach (get_object_vars($data) as $pName => $pVal) {
+                    $data->{$pName} = $this->replaceSerializationSafe($pVal, $pairs);
+                }
+            }
+            return $data;
+        }
+
+        if (is_string($data)) {
+            if ($data === '') return $data;
+
+            $matched = false;
+            foreach ($pairs as $from => $to) {
+                if (strpos($data, $from) !== false) {
+                    $matched = true;
+                    break;
+                }
+            }
+            if (!$matched) return $data;
+
+            if ($this->isSerializedString($data)) {
+                if (preg_match('/^O:\d+:"([^"]+)":/', $data, $m)) {
+                    if (!class_exists($m[1])) {
+                        return $this->replaceSerializedTokens($data, $pairs);
+                    }
+                }
+
+                $un = @unserialize($data);
+                if ($un !== false || $data === 'b:0;') {
+                    $replacedUn = $this->replaceSerializationSafe($un, $pairs);
+                    return serialize($replacedUn);
+                }
+
+                return $this->replaceSerializedTokens($data, $pairs);
+            }
+
+            if (isset($data[0]) && ($data[0] === '{' || $data[0] === '[')) {
+                $decoded = json_decode($data, true);
+                if (json_last_error() === JSON_ERROR_NONE && (is_array($decoded) || is_object($decoded))) {
+                    $replacedJson = $this->replaceSerializationSafe($decoded, $pairs);
+                    return json_encode($replacedJson, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+                }
+            }
+
+            return str_replace(array_keys($pairs), array_values($pairs), $data);
+        }
+
+        return $data;
+    }
+
+    /**
+     * Check if string is serialized.
+     */
+    private function isSerializedString($data): bool
+    {
+        if (!is_string($data)) return false;
+        $data = trim($data);
+        if ('N;' === $data) return true;
+        if (strlen($data) < 4 || ':' !== $data[1]) return false;
+        $last = substr($data, -1);
+        if (';' !== $last && '}' !== $last) return false;
+        $token = $data[0];
+        return ($token === 's' || $token === 'a' || $token === 'O' || $token === 'o' || $token === 'b' || $token === 'i' || $token === 'd');
+    }
+
+    /**
+     * Byte-accurate serialized token replacer.
+     */
+    private function replaceSerializedTokens(string $data, array $pairs): string
+    {
+        $offset = 0;
+        $result = '';
+        $pattern = '/s:(\d+):"/';
+
+        while (preg_match($pattern, $data, $matches, PREG_OFFSET_CAPTURE, $offset)) {
+            $matchStart = $matches[0][1];
+            $matchLen   = strlen($matches[0][0]);
+            $strLen     = (int) $matches[1][0];
+
+            $result .= substr($data, $offset, $matchStart - $offset);
+
+            $strStart = $matchStart + $matchLen;
+            $extracted = substr($data, $strStart, $strLen);
+            $afterStr  = substr($data, $strStart + $strLen, 2);
+
+            if ($afterStr === '";') {
+                $replaced = str_replace(array_keys($pairs), array_values($pairs), $extracted);
+                $newLen   = strlen($replaced);
+                $result  .= 's:' . $newLen . ':"' . $replaced . '";';
+                $offset   = $strStart + $strLen + 2;
+            } else {
+                $result .= substr($data, $matchStart, $matchLen);
+                $offset  = $matchStart + $matchLen;
+            }
+        }
+
+        $result .= substr($data, $offset);
+        return $result;
+    }
+
+
+    /**
+     * Action: Cleanup staging files, create permanent lock, and self-delete installer.
+     */
+    private function actionCleanup()
+    {
+        $this->logInstaller('INFO', 'Starting post-migration cleanup and log persistence.');
+
+        // 1. Remove staging directory
+        $this->deleteDirectory(WBM_STAGING_DIR);
+
+        // 2. Remove working lock if present
+        @unlink(WBM_RUN_LOCK);
+
+        // 3. Persist installer and bootstrap logs into protected WBM storage directory (if available)
+        $logPersistence = $this->persistInstallerLogs();
+
+        // 4. Create permanent lockout marker and pending admin auto-cleanup marker
+        file_put_contents(WBM_DONE_LOCK, "MIGRATION_COMPLETED\nDATE: " . gmdate('c') . "\nIP: " . ($_SERVER['REMOTE_ADDR'] ?? 'CLI') . "\n", LOCK_EX);
+        @file_put_contents(WBM_TARGET_DIR . '/.wbm_cleanup_pending', json_encode(['created_at' => gmdate('c')]), LOCK_EX);
+
+        // 5. Clear sensitive session data
+        unset($_SESSION['wbm_deploy_state']);
+        unset($_SESSION['wbm_authenticated']);
+        unset($_SESSION['wbm_csrf_token']);
+
+        // 6. Defer installer & backup file deletion until administrator logs into WordPress Admin
+        echo json_encode([
+            'success'                => true,
+            'self_deleted'           => false,
+            'deferred_to_login'      => true,
+            'installer_file'         => basename(WBM_INSTALLER_FILE),
+            'logs_persisted'         => $logPersistence['persisted'],
+            'logs_preserved_locally' => $logPersistence['preserved_locally'],
+            'message'                => 'Migration complete! Installer is locked. Log in to WordPress Admin to automatically delete the installer and backup archive files.',
+        ]);
+    }
+
+    /**
+     * Write an entry to the standalone bootstrap log.
+     */
+    private function logBootstrap(string $level, string $message): bool
+    {
+        return $this->writeStandaloneLog(WBM_INSTALLER_LOG_DIR . '/boot_' . WBM_INSTALLER_LOG_ID . '.log', $level, $message);
+    }
+
+    /**
+     * Write an entry to the standalone main installer log.
+     */
+    private function logInstaller(string $level, string $message): bool
+    {
+        return $this->writeStandaloneLog(WBM_INSTALLER_LOG_DIR . '/installer_' . WBM_INSTALLER_LOG_ID . '.log', $level, $message);
+    }
+
+    /**
+     * Append a redacted log line safely with file locking.
+     */
+    private function writeStandaloneLog(string $filePath, string $level, string $message): bool
+    {
+        try {
+            $dir = dirname($filePath);
+            if (!$this->ensureProtectedLogDir($dir)) {
+                return false;
+            }
+            if (is_link($filePath)) {
+                return false;
+            }
+
+            $ts = gmdate('Y-m-d H:i:s');
+            $lvl = strtoupper($level);
+            $cleanMsg = $this->redactLogMessage($message);
+            $line = "[{$ts} UTC] [{$lvl}] {$cleanMsg}\n";
+
+            $fp = @fopen($filePath, 'ab');
+            if (!$fp) {
+                return false;
+            }
+            $ok = false;
+            if (@flock($fp, LOCK_EX)) {
+                $bytes = @fwrite($fp, $line);
+                @fflush($fp);
+                @flock($fp, LOCK_UN);
+                $ok = ($bytes !== false && $bytes > 0);
+            }
+            @fclose($fp);
+            return $ok;
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /**
+     * Redact sensitive tokens, passwords, and salts before writing to installer logs.
+     */
+    private function redactLogMessage(string $msg): string
+    {
+        $patterns = [
+            '/(Authorization:\s*Bearer\s+)[A-Za-z0-9\-._~+\/]+=*/i' => '$1[REDACTED]',
+            '/(password[\'"]?\s*[:=]\s*[\'"]?)[^\'",\s]+([\'"]?)/i'  => '$1[REDACTED]$2',
+            '/(db_pass(?:word)?[\'"]?\s*[:=]\s*[\'"]?)[^\'",\s]+([\'"]?)/i' => '$1[REDACTED]$2',
+            '/(token[\'"]?\s*[:=]\s*[\'"]?)[^\'",\s]+([\'"]?)/i' => '$1[REDACTED]$2',
+        ];
+        return (string) preg_replace(array_keys($patterns), array_values($patterns), $msg);
+    }
+
+    /**
+     * Create a directory and drop index.php, .htaccess, and web.config protection files.
+     */
+    private function ensureProtectedLogDir(string $dir): bool
+    {
+        if (!is_dir($dir)) {
+            if (!@mkdir($dir, 0755, true) && !is_dir($dir)) {
+                return false;
+            }
+        }
+        if (is_link($dir) || !is_writable($dir)) {
+            return false;
+        }
+
+        $indexFile = $dir . '/index.php';
+        if (!file_exists($indexFile)) {
+            @file_put_contents($indexFile, "<?php\n// Silence is golden.\n");
+        }
+        $htaccessFile = $dir . '/.htaccess';
+        if (!file_exists($htaccessFile)) {
+            @file_put_contents($htaccessFile, "<IfModule authz_core_module>\n    Require all denied\n</IfModule>\n<IfModule !authz_core_module>\n    Deny from all\n</IfModule>\n");
+        }
+        $webConfigFile = $dir . '/web.config';
+        if (!file_exists($webConfigFile)) {
+            @file_put_contents($webConfigFile, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<configuration>\n    <system.webServer>\n        <authorization>\n            <deny users=\"*\" />\n        </authorization>\n    </system.webServer>\n</configuration>\n");
+        }
+        return true;
+    }
+
+    /**
+     * Persist bootstrap and main installer logs into protected WBM storage logs/installer/.
+     * Never deletes the source log unless destination regular-file, symlink, size, and SHA-256 checks succeed.
+     */
+    private function persistInstallerLogs(?string $overrideStorageBase = null): array
+    {
+        $persisted = [];
+        $preservedLocally = [];
+
+        $logFiles = [
+            WBM_INSTALLER_LOG_DIR . '/boot_' . WBM_INSTALLER_LOG_ID . '.log',
+            WBM_INSTALLER_LOG_DIR . '/installer_' . WBM_INSTALLER_LOG_ID . '.log',
+        ];
+
+        $storageBase = null;
+        if ($overrideStorageBase !== null && $overrideStorageBase !== '') {
+            $candidate = rtrim($overrideStorageBase, '/\\');
+            if (!is_link($candidate) && is_dir($candidate) && is_writable($candidate)) {
+                $storageBase = realpath($candidate) ?: $candidate;
+            }
+        } elseif (defined('WBM_STORAGE_DIR') && WBM_STORAGE_DIR && is_string(WBM_STORAGE_DIR)) {
+            $candidate = rtrim(WBM_STORAGE_DIR, '/\\');
+            if (!is_link($candidate) && is_dir($candidate) && is_writable($candidate)) {
+                $storageBase = realpath($candidate) ?: $candidate;
+            }
+        }
+
+        // Check wp-config.php for WBM_STORAGE_DIR if not defined in installer runtime
+        if ($storageBase === null && $overrideStorageBase === null) {
+            $wpCfg = WBM_TARGET_DIR . '/wp-config.php';
+            if (is_file($wpCfg) && is_readable($wpCfg)) {
+                $cfgContent = @file_get_contents($wpCfg);
+                if ($cfgContent && preg_match("/define\s*\(\s*['\"]WBM_STORAGE_DIR['\"]\s*,\s*['\"]([^'\"]+)['\"]\s*\)/", $cfgContent, $m)) {
+                    $cfgDir = rtrim($m[1], '/\\');
+                    if (!is_link($cfgDir) && is_dir($cfgDir) && is_writable($cfgDir)) {
+                        $storageBase = realpath($cfgDir) ?: $cfgDir;
+                    }
+                }
+            }
+        }
+
+        // Fallback to target site wp-content/uploads/wbm-backups
+        if ($storageBase === null && $overrideStorageBase === null && is_dir(WBM_TARGET_DIR . '/wp-content')) {
+            $storageBase = WBM_TARGET_DIR . '/wp-content/uploads/wbm-backups';
+        }
+
+        $destDir = null;
+        if ($storageBase !== null) {
+            $candidate = $storageBase . '/logs/installer';
+            if ($this->ensureProtectedLogDir($storageBase) &&
+                $this->ensureProtectedLogDir($storageBase . '/logs') &&
+                $this->ensureProtectedLogDir($candidate)) {
+                $realDest = realpath($candidate);
+                if ($realDest !== false && !is_link($realDest)) {
+                    $destDir = $realDest;
+                }
+            }
+        }
+
+        foreach ($logFiles as $srcFile) {
+            if (!file_exists($srcFile) || is_link($srcFile) || !is_file($srcFile) || !is_readable($srcFile)) {
+                continue;
+            }
+            $srcSize = @filesize($srcFile);
+            $srcHash = @hash_file('sha256', $srcFile);
+            $name = basename($srcFile);
+
+            $verified = false;
+            if ($destDir !== null && $destDir !== false && !is_link($destDir) && is_writable($destDir)) {
+                $destFile = $destDir . DIRECTORY_SEPARATOR . $name;
+                if (!is_link($destFile) && @copy($srcFile, $destFile)) {
+                    clearstatcache(true, $destFile);
+                    $destSize = @filesize($destFile);
+                    $destHash = (!is_link($destFile) && is_file($destFile)) ? @hash_file('sha256', $destFile) : false;
+                    $realDestFile = realpath($destFile);
+                    if (
+                        $realDestFile !== false &&
+                        strpos($realDestFile, $destDir . DIRECTORY_SEPARATOR) === 0 &&
+                        !is_link($destFile) &&
+                        is_file($destFile) &&
+                        $destSize !== false &&
+                        $destSize === $srcSize &&
+                        $destSize > 0 &&
+                        $srcHash !== false &&
+                        $destHash !== false &&
+                        hash_equals($srcHash, $destHash)
+                    ) {
+                        $verified = true;
+                    } else {
+                        // Remove partial or mismatched destination copy
+                        if (file_exists($destFile) && !is_link($destFile)) {
+                            @unlink($destFile);
+                        }
+                    }
+                }
+            }
+
+            if ($verified) {
+                @unlink($srcFile);
+                $persisted[] = $name;
+            } else {
+                // Preserve original source log if destination persistence or verification failed
+                $preservedLocally[] = $name;
+            }
+        }
+
+        // Remove temporary .wbm_installer_logs only if all logs were safely persisted
+        if (empty($preservedLocally) && is_dir(WBM_INSTALLER_LOG_DIR)) {
+            $this->deleteDirectory(WBM_INSTALLER_LOG_DIR);
+        }
+
+        $realTarget = realpath(WBM_TARGET_DIR);
+        $outsideWebRoot = ($destDir !== null && $realTarget !== false)
+            ? (strpos($destDir, $realTarget . DIRECTORY_SEPARATOR) !== 0 && $destDir !== $realTarget)
+            : false;
+
+        return [
+            'persisted'         => $persisted,
+            'preserved_locally' => $preservedLocally,
+            'outside_web_root'  => $outsideWebRoot,
+        ];
+    }
+
+    /**
+     * Validate ZIP package structure and manifest.
+     */
+    private function inspectZipPackage(string $zipPath)
+    {
+        $zip = new ZipArchive();
+        if ($zip->open($zipPath, ZipArchive::RDONLY) !== true) {
+            return null;
+        }
+
+        $manifestStr = $zip->getFromName('manifest.json');
+        $zip->close();
+
+        if (!$manifestStr) return null;
+        $manifest = json_decode($manifestStr, true);
+        if (!is_array($manifest) || empty($manifest['manifest_version'])) {
+            return null;
+        }
+
+        return ['manifest' => $manifest];
+    }
+
+    /**
+     * Validate archive entries for security risks (traversal, symlinks, absolute paths).
+     */
+    private function validateArchiveEntries(string $zipPath, array $manifest): array
+    {
+        $errors = [];
+        $zip = new ZipArchive();
+        if ($zip->open($zipPath, ZipArchive::RDONLY) !== true) {
+            return ['valid' => false, 'errors' => ['Could not open ZIP package for entry inspection.']];
+        }
+
+        $numFiles = $zip->numFiles;
+        $hasManifest = false;
+        $hasDatabase = false;
+        $filesCount = 0;
+        $totalBytes = 0;
+
+        $manifestEntries = $manifest['entries'] ?? [];
+        $manifestMap = [];
+        if (is_array($manifestEntries)) {
+            foreach ($manifestEntries as $me) {
+                if (isset($me['name'])) {
+                    $manifestMap[$me['name']] = $me;
+                }
+            }
+        }
+
+        for ($i = 0; $i < $numFiles; $i++) {
+            $stat = $zip->statIndex($i);
+            if (!$stat) continue;
+
+            $name = $stat['name'];
+
+            if ($name === 'manifest.json') $hasManifest = true;
+            if ($name === 'database.sql') $hasDatabase = true;
+
+            // Security Checks
+            if (strpos($name, '..') !== false) {
+                $errors[] = "Directory traversal detected in archive entry: {$name}";
+                break;
+            }
+            if (strpos($name, "\0") !== false) {
+                $errors[] = "Null byte detected in entry name: {$name}";
+                break;
+            }
+            if (preg_match('/^[a-zA-Z]:/', $name)) {
+                $errors[] = "Windows drive path detected in archive entry: {$name}";
+                break;
+            }
+            if (strpos($name, '/') === 0 || strpos($name, '\\') === 0) {
+                $errors[] = "Absolute path detected in archive entry: {$name}";
+                break;
+            }
+
+            // Reject symbolic link entries (Unix mode S_IFLNK = 0120000 / 0xA000)
+            $opsys = 0;
+            $attr = 0;
+            if (method_exists($zip, 'getExternalAttributesIndex')) {
+                $zip->getExternalAttributesIndex($i, $opsys, $attr);
+                if ((($attr >> 16) & 0170000) === 0120000) {
+                    $errors[] = "Symbolic link entry rejected in archive: {$name}";
+                    break;
+                }
+            }
+
+            $isSpecial = ($name === 'manifest.json' || $name === 'database.sql');
+            $isDir = (substr($name, -1) === '/' || substr($name, -1) === '\\');
+
+            // Detect unexpected archive entries not listed in manifest
+            if (!$isSpecial && !$isDir && !empty($manifestMap) && !isset($manifestMap[$name])) {
+                $errors[] = "Unexpected archive entry not listed in package manifest: {$name}";
+                break;
+            }
+
+            if (!$isDir) {
+                $filesCount++;
+                $totalBytes += $stat['size'];
+            }
+        }
+
+        // Verify all manifest entries are present in the archive with valid SHA-256
+        if (empty($errors) && !empty($manifestMap)) {
+            foreach ($manifestMap as $mName => $mEntry) {
+                if (empty($mEntry['sha256']) || !preg_match('/^[a-f0-9]{64}$/i', $mEntry['sha256'])) {
+                    $errors[] = "Manifest entry is missing a valid SHA-256 checksum: {$mName}";
+                    break;
+                }
+                if ($zip->locateName($mName) === false) {
+                    $errors[] = "Expected manifest entry not found in archive: {$mName}";
+                    break;
+                }
+            }
+        }
+
+        if ($zip->locateName('manifest.json') === false) {
+            $errors[] = "Package does not contain a manifest.json file.";
+        }
+
+        $zip->close();
+
+        return [
+            'valid'   => empty($errors),
+            'errors'  => $errors,
+            'summary' => [
+                'entries_count' => $filesCount,
+                'total_bytes'   => $totalBytes,
+                'has_database'  => $hasDatabase,
+                'has_files'     => ($filesCount > 1 || (!$hasDatabase && $filesCount >= 1)),
+            ],
+        ];
+    }
+
+    /**
+     * Recursively delete directory.
+     */
+    private function deleteDirectory(string $dir)
+    {
+        if (!file_exists($dir)) return;
+        $files = array_diff(scandir($dir), ['.', '..']);
+        foreach ($files as $file) {
+            $p = $dir . DIRECTORY_SEPARATOR . $file;
+            is_dir($p) ? $this->deleteDirectory($p) : @unlink($p);
+        }
+        @rmdir($dir);
+    }
+
+    /**
+     * Format bytes into readable string.
+     */
+    private function formatBytes(int $bytes): string
+    {
+        if ($bytes <= 0) return '0 B';
+        $units = ['B', 'KB', 'MB', 'GB', 'TB'];
+        $i = (int) floor(log($bytes, 1024));
+        return round($bytes / pow(1024, $i), 2) . ' ' . $units[$i];
+    }
+
+    /**
+     * Sanitize error message to prevent leaking passwords, paths, or tokens.
+     */
+    private function sanitizeDbError(string $msg): string
+    {
+        // Strip passwords
+        $msg = preg_replace('/password\s*=\s*[\'"][^\'"]*[\'"]/i', 'password=***', $msg);
+        // Strip absolute paths
+        $msg = str_replace([__DIR__, dirname(__DIR__)], '[ROOT]', $msg);
+        return htmlspecialchars($msg, ENT_QUOTES, 'UTF-8');
+    }
+
+    /**
+     * Render the single-file responsive HTML/CSS/JS user interface.
+     */
+    private function renderHtml()
+    {
+        $pkgName = htmlspecialchars($this->config['package_name'] ?? '');
+        $version = htmlspecialchars(WBM_INSTALLER_VERSION);
+        $fileName = htmlspecialchars(basename(WBM_INSTALLER_FILE));
+        $hasToken = !empty($this->config['token_hash']) || !empty($this->config['password_hash']);
+
+        // When no password or token is required, auto-authenticate session on initial page load
+        if (!$hasToken) {
+            $_SESSION['wbm_authenticated'] = true;
+            if (empty($_SESSION['wbm_csrf_token'])) {
+                $_SESSION['wbm_csrf_token'] = bin2hex(random_bytes(32));
+            }
+        }
+
+        $detectedWpConfig = self::parseWpConfigDbDetails();
+
+        header('Content-Type: text/html; charset=utf-8');
+        header('X-Content-Type-Options: nosniff');
+        header('X-Frame-Options: SAMEORIGIN');
+?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>WP Backup &amp; Migrator — Standalone Installer</title>
+    <style>
+        :root {
+            --primary: #2271b1;
+            --primary-hover: #135e96;
+            --success: #008a20;
+            --danger: #d63638;
+            --warning: #dba617;
+            --text-dark: #1d2327;
+            --text-muted: #646970;
+            --border: #c3c4c7;
+            --bg-light: #f0f2f5;
+            --card-bg: #ffffff;
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen-Sans, Ubuntu, Cantarell, "Helvetica Neue", sans-serif;
+            background: var(--bg-light);
+            color: var(--text-dark);
+            line-height: 1.5;
+            display: flex;
+            flex-direction: column;
+            min-height: 100vh;
+        }
+        .header {
+            background: #1d2327;
+            color: #fff;
+            padding: 16px 24px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+        .header-title { font-size: 18px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+        .header-badge { font-size: 11px; background: rgba(255,255,255,0.2); padding: 2px 8px; border-radius: 12px; }
+        .main-container {
+            max-width: 780px;
+            width: 100%;
+            margin: 32px auto;
+            padding: 0 16px;
+            flex: 1;
+        }
+        .stepper {
+            display: flex;
+            background: var(--card-bg);
+            border-radius: 8px;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+            margin-bottom: 24px;
+            overflow-x: auto;
+        }
+        .step {
+            flex: 1;
+            text-align: center;
+            padding: 14px 8px;
+            font-size: 13px;
+            font-weight: 500;
+            color: var(--text-muted);
+            border-bottom: 3px solid transparent;
+            min-width: 110px;
+        }
+        .step.active { color: var(--primary); border-bottom-color: var(--primary); font-weight: 600; }
+        .step.completed { color: var(--success); border-bottom-color: var(--success); }
+        .card {
+            background: var(--card-bg);
+            border-radius: 8px;
+            box-shadow: 0 1px 4px rgba(0,0,0,0.08);
+            padding: 28px;
+            margin-bottom: 24px;
+        }
+        .card-title { font-size: 20px; font-weight: 600; margin-bottom: 8px; }
+        .card-desc { font-size: 14px; color: var(--text-muted); margin-bottom: 20px; }
+        .form-group { margin-bottom: 18px; }
+        .form-group label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+        .form-group input, .form-group select {
+            width: 100%;
+            padding: 10px 12px;
+            border: 1px solid var(--border);
+            border-radius: 4px;
+            font-size: 14px;
+        }
+        .form-group input:focus, .form-group select:focus {
+            outline: none;
+            border-color: var(--primary);
+            box-shadow: 0 0 0 1px var(--primary);
+        }
+        .form-group .hint { font-size: 12px; color: var(--text-muted); margin-top: 4px; }
+        .btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            padding: 10px 20px;
+            font-size: 14px;
+            font-weight: 600;
+            border-radius: 4px;
+            border: none;
+            cursor: pointer;
+            text-decoration: none;
+            transition: all 0.15s ease;
+        }
+        .btn-primary { background: var(--primary); color: #fff; }
+        .btn-primary:hover { background: var(--primary-hover); }
+        .btn-secondary { background: #f0f0f1; color: var(--text-dark); border: 1px solid var(--border); }
+        .btn-secondary:hover { background: #e5e5e5; }
+        .btn-success { background: var(--success); color: #fff; }
+        .btn-success:hover { background: #007017; }
+        .btn:disabled { opacity: 0.6; cursor: not-allowed; }
+        .action-bar { display: flex; justify-content: space-between; align-items: center; margin-top: 24px; pt-4; }
+        .alert {
+            padding: 12px 16px;
+            border-radius: 4px;
+            font-size: 13px;
+            margin-bottom: 18px;
+            border-left: 4px solid transparent;
+        }
+        .alert-danger { background: #fcf0f1; color: #8a1f11; border-left-color: var(--danger); }
+        .alert-success { background: #f0f9f2; color: #005a10; border-left-color: var(--success); }
+        .alert-warning { background: #fff8e5; color: #7a5d00; border-left-color: var(--warning); }
+        .table-checks { width: 100%; border-collapse: collapse; margin-top: 12px; }
+        .table-checks th, .table-checks td { padding: 10px 12px; text-align: left; border-bottom: 1px solid #f0f0f1; font-size: 13px; }
+        .badge { padding: 3px 8px; border-radius: 12px; font-size: 11px; font-weight: 600; }
+        .badge-pass { background: #e6f7ec; color: var(--success); }
+        .badge-fail { background: #fbeae5; color: var(--danger); }
+        .progress-box { margin-top: 20px; }
+        .progress-bar-bg { width: 100%; height: 18px; background: #e0e2e5; border-radius: 9px; overflow: hidden; margin-bottom: 8px; }
+        .progress-bar-fill { height: 100%; width: 0%; background: var(--primary); transition: width 0.3s ease; border-radius: 9px; }
+        .progress-label { display: flex; justify-content: space-between; font-size: 13px; color: var(--text-muted); }
+        .log-console {
+            background: #1e1e1e;
+            color: #d4d4d4;
+            font-family: monospace;
+            font-size: 12px;
+            padding: 14px;
+            border-radius: 6px;
+            height: 160px;
+            overflow-y: auto;
+            margin-top: 16px;
+            line-height: 1.6;
+        }
+        .log-line { margin-bottom: 4px; }
+        .log-line.success { color: #89d185; }
+        .log-line.error { color: #f48771; }
+        .footer { text-align: center; font-size: 12px; color: var(--text-muted); padding: 16px; margin-top: auto; }
+        .hidden { display: none !important; }
+    </style>
+</head>
+<body>
+    <header class="header">
+        <div class="header-title">
+            <span>&#128230;</span>
+            <span>WP Backup &amp; Migrator</span>
+            <span class="header-badge">Standalone Installer v<?php echo $version; ?></span>
+        </div>
+        <div style="font-size:12px;color:#a7aaad;">File: <?php echo $fileName; ?></div>
+    </header>
+
+    <main class="main-container">
+        <!-- Wizard Navigation Stepper -->
+        <div class="stepper" id="stepper">
+            <div class="step active" id="nav-step-1">1. Setup &amp; Package</div>
+            <div class="step" id="nav-step-2">2. Environment</div>
+            <div class="step" id="nav-step-3">3. Database</div>
+            <div class="step" id="nav-step-4">4. Deployment</div>
+            <div class="step" id="nav-step-5">5. Complete</div>
+        </div>
+
+        <div id="alert-container"></div>
+
+        <!-- STEP 1: SETUP & PACKAGE SELECTION -->
+        <section class="card" id="step-1">
+            <h2 class="card-title">Setup &amp; Package Selection</h2>
+            <p class="card-desc">Review your detected backup package (.zip) to deploy into this WordPress environment.</p>
+
+            <?php if ($hasToken): ?>
+            <div class="form-group">
+                <label for="auth-token">Installer Password</label>
+                <input type="password" id="auth-token" placeholder="Enter installer password" autocomplete="current-password">
+                <div class="hint">A security password is required to deploy this package.</div>
+            </div>
+            <?php endif; ?>
+
+            <div class="form-group" id="package-select-group">
+                <label for="package-select" style="display:flex;justify-content:space-between;align-items:center;">
+                    <span>Backup Archive Package (.zip)</span>
+                    <button type="button" class="btn btn-secondary btn-sm" style="padding:2px 8px;font-size:11px;" onclick="WbmApp.loadPackages()">Scan / Refresh</button>
+                </label>
+                <select id="package-select">
+                    <option value="">Scanning for packages in current directory...</option>
+                </select>
+                <div class="hint">Ensure the backup archive is uploaded to the same directory as this installer.</div>
+            </div>
+
+            <div id="no-package-notice" class="alert alert-warning hidden" style="margin-top:12px;">
+                <strong>No backup archive found!</strong><br>
+                No valid <code>.zip</code> backup packages were found in <code><?php echo htmlspecialchars(WBM_TARGET_DIR); ?></code>.<br>
+                Please upload your backup ZIP package to this directory, then click <strong>Scan / Refresh</strong> above.
+            </div>
+
+            <div id="package-summary-card" class="alert alert-success hidden" style="margin-top:12px;">
+                <strong id="summary-pkg-name">Package Validated</strong><br>
+                <span id="summary-pkg-details" style="font-size:12px;"></span>
+            </div>
+
+            <div class="action-bar">
+                <div></div>
+                <button class="btn btn-primary" id="btn-step-1-next">Continue to Environment Checks &rarr;</button>
+            </div>
+        </section>
+
+        <!-- STEP 2: ENVIRONMENT CHECKS -->
+        <section class="card hidden" id="step-2">
+            <h2 class="card-title">Environment &amp; Capability Checks</h2>
+            <p class="card-desc">Verifying server environment, PHP extensions, and write permissions for the destination site.</p>
+
+            <table class="table-checks" id="env-checks-table">
+                <thead>
+                    <tr><th>Requirement</th><th>Required</th><th>Detected</th><th>Status</th></tr>
+                </thead>
+                <tbody id="env-checks-body">
+                    <tr><td colspan="4">Testing system environment...</td></tr>
+                </tbody>
+            </table>
+
+            <div class="action-bar">
+                <button class="btn btn-secondary" onclick="WbmApp.goToStep(1)">&larr; Back</button>
+                <button class="btn btn-primary" id="btn-step-2-next">Configure Database &rarr;</button>
+            </div>
+        </section>
+
+        <!-- STEP 3: DATABASE CONFIGURATION -->
+        <section class="card hidden" id="step-3">
+            <h2 class="card-title">Database Configuration</h2>
+            <p class="card-desc">Enter the MySQL / MariaDB database credentials for the destination WordPress installation.</p>
+
+            <!-- Existing wp-config.php Detection Banner -->
+            <div id="wp-config-detected-banner" class="alert hidden" style="background:#e7f3fd;border-left:4px solid var(--primary);color:#0c5460;margin-bottom:20px;padding:14px 16px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
+                    <div>
+                        <strong style="display:block;font-size:14px;margin-bottom:4px;color:#0b4d75;">&#128196; Existing WordPress Configuration Detected (<code>wp-config.php</code>)</strong>
+                        <div style="font-size:13px;line-height:1.6;color:#2c3338;">
+                            Database: <strong id="cfg-summary-db" style="color:#000;"></strong> &bull;
+                            Host: <strong id="cfg-summary-host" style="color:#000;"></strong> &bull;
+                            User: <strong id="cfg-summary-user" style="color:#000;"></strong> &bull;
+                            Prefix: <strong id="cfg-summary-prefix" style="color:#000;"></strong>
+                        </div>
+                    </div>
+                    <button type="button" class="btn btn-primary" id="btn-autofill-db" style="padding:8px 16px;font-size:13px;white-space:nowrap;">
+                        &#9889; Auto-Fill DB Credentials
+                    </button>
+                </div>
+            </div>
+
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
+                <div class="form-group">
+                    <label for="db-host">Database Host</label>
+                    <input type="text" id="db-host" value="localhost">
+                    <div class="hint">Usually "localhost" or "127.0.0.1".</div>
+                </div>
+                <div class="form-group">
+                    <label for="db-name">Database Name</label>
+                    <input type="text" id="db-name" placeholder="wordpress">
+                </div>
+            </div>
+
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
+                <div class="form-group">
+                    <label for="db-user">Database User</label>
+                    <input type="text" id="db-user" placeholder="root">
+                </div>
+                <div class="form-group">
+                    <label for="db-pass">Database Password</label>
+                    <input type="password" id="db-pass" autocomplete="new-password">
+                </div>
+            </div>
+
+            <div class="form-group" style="max-width:200px;">
+                <label for="db-prefix">Table Prefix</label>
+                <input type="text" id="db-prefix" value="wp_">
+            </div>
+
+            <div style="margin-top:12px;">
+                <button class="btn btn-secondary" id="btn-test-db">Test Database Connection</button>
+                <span id="db-test-status" style="margin-left:12px;font-size:13px;"></span>
+            </div>
+
+            <h3 style="margin-top:24px;margin-bottom:8px;font-size:15px;color:var(--text);border-top:1px solid var(--border);padding-top:16px;">
+                Migration URL &amp; Path Mapping (Batch 8)
+            </h3>
+            <p style="font-size:13px;color:var(--text-muted);margin-bottom:12px;">
+                Specify source and destination parameters. Serialized PHP data, JSON values, and database references will be updated safely.
+            </p>
+
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
+                <div class="form-group">
+                    <label for="mig-source-url">Source Site URL (Old)</label>
+                    <input type="text" id="mig-source-url" placeholder="https://oldsite.com">
+                </div>
+                <div class="form-group">
+                    <label for="mig-dest-url">Destination Site URL (New)</label>
+                    <input type="text" id="mig-dest-url" placeholder="https://newsite.com">
+                </div>
+            </div>
+
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
+                <div class="form-group">
+                    <label for="mig-source-path">Source Filesystem Path (Optional)</label>
+                    <input type="text" id="mig-source-path" placeholder="/var/www/oldsite">
+                </div>
+                <div class="form-group">
+                    <label for="mig-dest-path">Destination Filesystem Path</label>
+                    <input type="text" id="mig-dest-path" value="<?php echo htmlspecialchars(WBM_TARGET_DIR); ?>">
+                </div>
+            </div>
+
+            <div class="action-bar">
+                <button class="btn btn-secondary" onclick="WbmApp.goToStep(2)">&larr; Back</button>
+                <button class="btn btn-primary" id="btn-step-3-next">Start Deployment &rarr;</button>
+            </div>
+        </section>
+
+        <!-- STEP 4: DEPLOYMENT PROGRESS -->
+        <section class="card hidden" id="step-4">
+            <h2 class="card-title">Deploying Backup Package</h2>
+            <p class="card-desc">Restoring database tables and extracting site files into destination directory. Please do not close this window.</p>
+
+            <div class="progress-box">
+                <div class="progress-bar-bg">
+                    <div class="progress-bar-fill" id="deploy-progress-fill"></div>
+                </div>
+                <div class="progress-label">
+                    <span id="deploy-status-text">Preparing deployment...</span>
+                    <strong id="deploy-progress-pct">0%</strong>
+                </div>
+            </div>
+
+            <div class="log-console" id="log-console">
+                <div class="log-line">[info] Standalone migration installer initialized.</div>
+            </div>
+        </section>
+
+        <!-- STEP 5: RESTORE COMPLETE -->
+        <section class="card hidden" id="step-5">
+            <h2 class="card-title" style="color:var(--success);">&#10004; Migration Successfully Completed!</h2>
+            <p class="card-desc">Your WordPress backup package has been deployed to this server.</p>
+
+            <div class="alert alert-success" id="cleanup-alert-box">
+                <strong>Installer Cleanup:</strong>
+                <span id="cleanup-message">Cleaning up temporary staging files and locking installer...</span>
+            </div>
+
+            <div id="verification-report-box" style="margin:20px 0;"></div>
+
+            <div style="margin:24px 0;display:flex;gap:12px;flex-wrap:wrap;">
+                <a href="./wp-admin/admin.php?page=wp-backup-migrator" class="btn btn-primary">Admin Login &amp; Auto-Cleanup &rarr;</a>
+                <a href="./" class="btn btn-secondary" target="_blank">Visit Site Home</a>
+            </div>
+        </section>
+    </main>
+
+    <footer class="footer">
+        WP Backup &amp; Migrator &bull; Standalone Deployment Foundation
+    </footer>
+
+    <script>
+    (function() {
+        var state = {
+            step: 1,
+            csrfToken: <?php echo json_encode($_SESSION['wbm_csrf_token'] ?? null); ?>,
+            hasToken: <?php echo $hasToken ? 'true' : 'false'; ?>,
+            authenticated: <?php echo (!$hasToken || !empty($_SESSION['wbm_authenticated'])) ? 'true' : 'false'; ?>,
+            packageFile: null,
+            dbCreds: {},
+            isDeploying: false,
+            wpConfigDb: <?php echo json_encode($detectedWpConfig); ?>
+        };
+
+        function showAlert(msg, type) {
+            var box = document.getElementById('alert-container');
+            box.innerHTML = '<div class="alert alert-' + (type || 'danger') + '">' + msg + '</div>';
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+        }
+
+        function clearAlert() {
+            document.getElementById('alert-container').innerHTML = '';
+        }
+
+        function log(msg, type) {
+            var c = document.getElementById('log-console');
+            var d = document.createElement('div');
+            d.className = 'log-line ' + (type || 'info');
+            d.textContent = '[' + new Date().toLocaleTimeString() + '] ' + msg;
+            c.appendChild(d);
+            c.scrollTop = c.scrollHeight;
+        }
+
+        function post(action, data) {
+            return new Promise(function(resolve, reject) {
+                var fd = new FormData();
+                fd.append('action', action);
+                if (state.csrfToken) fd.append('csrf_token', state.csrfToken);
+                if (data) {
+                    for (var k in data) {
+                        if (data.hasOwnProperty(k)) fd.append(k, data[k]);
+                    }
+                }
+                var xhr = new XMLHttpRequest();
+                xhr.open('POST', window.location.href, true);
+                if (state.csrfToken) {
+                    xhr.setRequestHeader('X-WBM-CSRF', state.csrfToken);
+                }
+                xhr.onload = function() {
+                    try {
+                        var res = JSON.parse(xhr.responseText);
+                        if (xhr.status >= 200 && xhr.status < 300 && res.success) {
+                            resolve(res);
+                        } else {
+                            reject(new Error(res.error || 'Server returned status ' + xhr.status));
+                        }
+                    } catch (e) {
+                        reject(new Error('Invalid response from server: ' + xhr.responseText.substring(0, 100)));
+                    }
+                };
+                xhr.onerror = function() { reject(new Error('Network transport error.')); };
+                xhr.send(fd);
+            });
+        }
+
+        window.WbmApp = {
+            goToStep: function(num) {
+                clearAlert();
+                state.step = num;
+                for (var i = 1; i <= 5; i++) {
+                    var el = document.getElementById('step-' + i);
+                    var nav = document.getElementById('nav-step-' + i);
+                    if (el) el.classList.toggle('hidden', i !== num);
+                    if (nav) {
+                        nav.classList.toggle('active', i === num);
+                        nav.classList.toggle('completed', i < num);
+                    }
+                }
+                if (num === 2) {
+                    WbmApp.runEnvChecks();
+                }
+                if (num === 3) {
+                    WbmApp.checkExistingWpConfig();
+                }
+            },
+
+            authenticate: function() {
+                var tokenInput = document.getElementById('auth-token');
+                var token = tokenInput ? tokenInput.value.trim() : '';
+                return post('auth', { token: token }).then(function(res) {
+                    state.csrfToken = res.csrf_token;
+                    return res;
+                });
+            },
+
+            loadPackages: function() {
+                return post('discover_packages').then(function(res) {
+                    var sel = document.getElementById('package-select');
+                    var noPkgCard = document.getElementById('no-package-notice');
+                    var btnNext = document.getElementById('btn-step-1-next');
+                    var summaryCard = document.getElementById('package-summary-card');
+
+                    sel.innerHTML = '';
+                    if (!res.packages || res.packages.length === 0) {
+                        sel.innerHTML = '<option value="">-- No backup ZIP packages found in this directory --</option>';
+                        if (noPkgCard) noPkgCard.classList.remove('hidden');
+                        if (btnNext) btnNext.disabled = true;
+                        if (summaryCard) summaryCard.classList.add('hidden');
+                        state.packageFile = null;
+                        return;
+                    }
+
+                    if (noPkgCard) noPkgCard.classList.add('hidden');
+                    if (btnNext) btnNext.disabled = false;
+
+                    var defaultIdx = 0;
+                    res.packages.forEach(function(pkg, idx) {
+                        var opt = document.createElement('option');
+                        opt.value = pkg.file_name;
+                        opt.textContent = pkg.file_name + ' (' + pkg.size_fmt + ')';
+                        if (pkg.is_default) {
+                            opt.selected = true;
+                            defaultIdx = idx;
+                        }
+                        sel.appendChild(opt);
+                    });
+                    sel.selectedIndex = defaultIdx;
+                    sel.onchange = WbmApp.onPackageSelected;
+                    WbmApp.onPackageSelected();
+                }).catch(function(err) {
+                    showAlert('Failed to scan for packages: ' + err.message, 'danger');
+                });
+            },
+
+            onPackageSelected: function() {
+                var sel = document.getElementById('package-select');
+                var val = sel.value;
+                state.packageFile = val;
+                if (!val) return;
+                post('validate_package', { package_file: val }).then(function(res) {
+                    var card = document.getElementById('package-summary-card');
+                    card.classList.remove('hidden');
+                    document.getElementById('summary-pkg-name').textContent = 'Package Validated: ' + res.package.file_name;
+                    var dbText = res.summary.has_database ? 'Database included' : 'No database';
+                    var filesText = res.summary.entries_count + ' files (' + res.package.size_fmt + ')';
+                    document.getElementById('summary-pkg-details').textContent = dbText + ' &bull; ' + filesText;
+                    var pkgPrefix = (res.manifest && res.manifest.source_site && res.manifest.source_site.table_prefix)
+                        || (res.manifest && res.manifest.database && res.manifest.database.table_prefix)
+                        || '';
+                    state.sourceTablePrefix = pkgPrefix;
+                    if (pkgPrefix && document.getElementById('db-prefix')) {
+                        document.getElementById('db-prefix').value = pkgPrefix;
+                    }
+                    if (res.manifest && res.manifest.source_site) {
+                        var srcUrl = res.manifest.source_site.url || res.manifest.source_site.home_url || '';
+                        if (document.getElementById('mig-source-url') && srcUrl) {
+                            document.getElementById('mig-source-url').value = srcUrl;
+                        }
+                    }
+                    if (document.getElementById('mig-dest-url') && !document.getElementById('mig-dest-url').value) {
+                        var guessedDest = window.location.origin + window.location.pathname.replace(/\/[^\/]+$/, '');
+                        document.getElementById('mig-dest-url').value = guessedDest;
+                    }
+                }).catch(function(err) {
+                    showAlert(err.message, 'danger');
+                });
+            },
+
+            runEnvChecks: function() {
+                var tbody = document.getElementById('env-checks-body');
+                tbody.innerHTML = '<tr><td colspan="4">Testing system environment...</td></tr>';
+                post('check_environment').then(function(res) {
+                    tbody.innerHTML = '';
+                    var canDeploy = res.can_deploy;
+                    for (var k in res.checks) {
+                        var c = res.checks[k];
+                        var tr = document.createElement('tr');
+                        tr.innerHTML = '<td><strong>' + c.name + '</strong></td>' +
+                                       '<td>' + c.required + '</td>' +
+                                       '<td>' + c.current + '</td>' +
+                                       '<td><span class="badge ' + (c.pass ? 'badge-pass">PASS' : 'badge-fail">FAIL') + '</span></td>';
+                        tbody.appendChild(tr);
+                    }
+                    document.getElementById('btn-step-2-next').disabled = !canDeploy;
+                    if (!canDeploy) {
+                        showAlert('One or more critical environment requirements failed. Please resolve them before proceeding.', 'danger');
+                    }
+                }).catch(function(err) {
+                    showAlert('Environment check failed: ' + err.message, 'danger');
+                });
+            },
+
+            checkExistingWpConfig: function() {
+                var banner = document.getElementById('wp-config-detected-banner');
+                if (!banner) return;
+                if (state.wpConfigDb && state.wpConfigDb.found) {
+                    var cfg = state.wpConfigDb;
+                    var dbEl = document.getElementById('cfg-summary-db');
+                    var hostEl = document.getElementById('cfg-summary-host');
+                    var userEl = document.getElementById('cfg-summary-user');
+                    var prefixEl = document.getElementById('cfg-summary-prefix');
+                    if (dbEl) dbEl.textContent = cfg.db_name || '(unknown)';
+                    if (hostEl) hostEl.textContent = cfg.db_host || 'localhost';
+                    if (userEl) userEl.textContent = cfg.db_user || '(none)';
+                    if (prefixEl) prefixEl.textContent = cfg.db_prefix || 'wp_';
+                    banner.classList.remove('hidden');
+                } else {
+                    banner.classList.add('hidden');
+                }
+            },
+
+            autoFillFromWpConfig: function() {
+                if (!state.wpConfigDb || !state.wpConfigDb.found) return;
+                var cfg = state.wpConfigDb;
+                if (document.getElementById('db-host')) document.getElementById('db-host').value = cfg.db_host || 'localhost';
+                if (document.getElementById('db-name')) document.getElementById('db-name').value = cfg.db_name || '';
+                if (document.getElementById('db-user')) document.getElementById('db-user').value = cfg.db_user || '';
+                if (document.getElementById('db-pass')) document.getElementById('db-pass').value = cfg.db_pass || '';
+                if (document.getElementById('db-prefix')) {
+                    if (state.sourceTablePrefix) {
+                        document.getElementById('db-prefix').value = state.sourceTablePrefix;
+                    } else if (cfg.db_prefix) {
+                        document.getElementById('db-prefix').value = cfg.db_prefix;
+                    }
+                }
+
+                var status = document.getElementById('db-test-status');
+                if (status) {
+                    status.textContent = 'Auto-filled from wp-config.php. Testing connection...';
+                    status.style.color = 'var(--primary)';
+                }
+                WbmApp.testDatabase();
+            },
+
+            testDatabase: function() {
+                var status = document.getElementById('db-test-status');
+                status.textContent = 'Testing connection...';
+                status.style.color = '#646970';
+                var creds = {
+                    db_host: document.getElementById('db-host').value.trim(),
+                    db_name: document.getElementById('db-name').value.trim(),
+                    db_user: document.getElementById('db-user').value.trim(),
+                    db_pass: document.getElementById('db-pass').value,
+                    db_prefix: document.getElementById('db-prefix').value.trim()
+                };
+                post('test_database', creds).then(function(res) {
+                    status.textContent = 'Connection Successful (MySQL ' + res.server_version + ')';
+                    status.style.color = 'var(--success)';
+                    state.dbCreds = creds;
+                }).catch(function(err) {
+                    status.textContent = 'Failed: ' + err.message;
+                    status.style.color = 'var(--danger)';
+                });
+            },
+
+            startDeployment: function() {
+                WbmApp.goToStep(4);
+                state.isDeploying = true;
+                log('Beginning standalone deployment workflow...', 'info');
+
+                var payload = Object.assign({
+                    package_file: state.packageFile,
+                    phase: 'init',
+                    source_url: document.getElementById('mig-source-url') ? document.getElementById('mig-source-url').value.trim() : '',
+                    dest_url: document.getElementById('mig-dest-url') ? document.getElementById('mig-dest-url').value.trim() : '',
+                    source_path: document.getElementById('mig-source-path') ? document.getElementById('mig-source-path').value.trim() : '',
+                    dest_path: document.getElementById('mig-dest-path') ? document.getElementById('mig-dest-path').value.trim() : ''
+                }, state.dbCreds);
+                WbmApp.runDeploySlice(payload);
+            },
+
+            runDeploySlice: function(payload) {
+                post('deploy_slice', payload).then(function(res) {
+                    var pct = res.progress || 0;
+                    document.getElementById('deploy-progress-fill').style.width = pct + '%';
+                    document.getElementById('deploy-progress-pct').textContent = pct + '%';
+                    document.getElementById('deploy-status-text').textContent = res.message || 'Processing...';
+                    log(res.message, 'info');
+
+                    if (res.phase === 'verify_migration' || res.next_phase === 'cleanup') {
+                        if (res.verification) {
+                            WbmApp.renderVerification(res.verification);
+                        }
+                        // All phases complete, run cleanup
+                        WbmApp.runCleanup();
+                    } else {
+                        // Call next slice
+                        var nextPayload = Object.assign({}, payload, { phase: res.next_phase });
+                        setTimeout(function() {
+                            WbmApp.runDeploySlice(nextPayload);
+                        }, 250);
+                    }
+                }).catch(function(err) {
+                    log('Deployment failed: ' + err.message, 'error');
+                    showAlert('Deployment encountered an error: ' + err.message, 'danger');
+                });
+            },
+
+            renderVerification: function(report) {
+                var container = document.getElementById('verification-report-box');
+                if (!container || !report || !report.checks) return;
+                var html = '<h3 style="font-size:15px;margin-bottom:12px;color:var(--text);">Migration Verification Checks</h3>';
+                html += '<div style="display:flex;gap:16px;margin-bottom:14px;font-size:13px;">';
+                html += '<span><strong>Passed:</strong> ' + report.summary.passed + '</span>';
+                if (report.summary.warnings > 0) html += '<span style="color:#d97706;"><strong>Warnings:</strong> ' + report.summary.warnings + '</span>';
+                if (report.summary.failed > 0) html += '<span style="color:var(--danger);"><strong>Failed:</strong> ' + report.summary.failed + '</span>';
+                html += '</div>';
+
+                report.checks.forEach(function(c) {
+                    var color = c.status === 'pass' ? 'var(--success)' : (c.status === 'warning' ? '#d97706' : 'var(--danger)');
+                    var badge = c.status === 'pass' ? 'badge-pass' : (c.status === 'warning' ? 'badge-warn' : 'badge-fail');
+                    html += '<div style="display:flex;align-items:center;justify-content:space-between;padding:8px 12px;margin-bottom:6px;background:#f9fafb;border-radius:4px;border-left:4px solid ' + color + ';font-size:13px;">';
+                    html += '<div><strong>' + c.name + ':</strong> <span style="color:#50575e;margin-left:6px;">' + c.message + '</span></div>';
+                    html += '<span class="badge ' + badge + '">' + c.status.toUpperCase() + '</span>';
+                    html += '</div>';
+                });
+                container.innerHTML = html;
+            },
+
+            runCleanup: function() {
+                log('Executing post-deployment cleanup and self-deletion...', 'info');
+                post('cleanup').then(function(res) {
+                    log(res.message, 'success');
+                    document.getElementById('cleanup-message').textContent = res.message;
+                    WbmApp.goToStep(5);
+                }).catch(function(err) {
+                    log('Cleanup notice: ' + err.message, 'error');
+                    WbmApp.goToStep(5);
+                });
+            }
+        };
+
+        // Wire up initial event handlers
+        document.getElementById('btn-step-1-next').onclick = function() {
+            clearAlert();
+            if (state.hasToken && !state.authenticated) {
+                var tokenInput = document.getElementById('auth-token');
+                var token = tokenInput ? tokenInput.value.trim() : '';
+                if (!token) {
+                    showAlert('Please enter the installer password to continue.', 'danger');
+                    return;
+                }
+                WbmApp.authenticate().then(function() {
+                    if (!state.packageFile) {
+                        showAlert('Please select a valid backup package to deploy.', 'danger');
+                        return;
+                    }
+                    WbmApp.goToStep(2);
+                }).catch(function(err) {
+                    showAlert(err.message, 'danger');
+                });
+            } else {
+                if (!state.packageFile) {
+                    showAlert('Please select a valid backup package to deploy.', 'danger');
+                    return;
+                }
+                WbmApp.goToStep(2);
+            }
+        };
+
+        document.getElementById('btn-step-2-next').onclick = function() {
+            WbmApp.goToStep(3);
+        };
+
+        var btnAutofill = document.getElementById('btn-autofill-db');
+        if (btnAutofill) {
+            btnAutofill.onclick = function(e) {
+                e.preventDefault();
+                WbmApp.autoFillFromWpConfig();
+            };
+        }
+
+        document.getElementById('btn-test-db').onclick = function(e) {
+            e.preventDefault();
+            WbmApp.testDatabase();
+        };
+
+        document.getElementById('btn-step-3-next').onclick = function() {
+            clearAlert();
+            var name = document.getElementById('db-name').value.trim();
+            var user = document.getElementById('db-user').value.trim();
+            if (!name || !user) {
+                showAlert('Database name and username are required.', 'danger');
+                return;
+            }
+            if (!confirm('Warning: This will import the backup database into "' + name + '" and deploy files to the web root. Are you sure you wish to proceed?')) {
+                return;
+            }
+            state.dbCreds = {
+                db_host: document.getElementById('db-host').value.trim(),
+                db_name: name,
+                db_user: user,
+                db_pass: document.getElementById('db-pass').value,
+                db_prefix: document.getElementById('db-prefix').value.trim()
+            };
+            WbmApp.startDeployment();
+        };
+
+        // Initial bootstrap: load packages immediately if unauthenticated or authenticated
+        if (!state.hasToken || state.authenticated) {
+            WbmApp.loadPackages();
+        } else {
+            // A password is required. Check if existing session was already authenticated
+            post('status').then(function(res) {
+                if (res.authenticated) {
+                    state.authenticated = true;
+                    state.csrfToken = res.csrf_token;
+                    WbmApp.loadPackages();
+                }
+            }).catch(function() {
+                // Wait for user to input password
+            });
+        }
+    })();
+    </script>
+</body>
+</html>
+<?php
+    }
+}
+
+// 4. Execute Standalone Installer Application
+$installer = new WbmStandaloneInstaller($embeddedConfig);
+$installer->run();

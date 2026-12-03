@@ -32,9 +32,11 @@ class ExclusionEngine
      */
     const DEFAULT_WILDCARD_PATTERNS = [
         'wbm_backup_*.zip',
+        'wbm_backup_*.wbma',
         'wbm_installer_*.php',
         'installer.php',
         '*.zip.part',
+        '*.wbma.part',
         '*.sql.part',
     ];
 

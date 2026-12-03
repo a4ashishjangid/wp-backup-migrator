@@ -124,7 +124,11 @@ class JobWorker
                         break; // Yield slice
                     }
                 } elseif ($stage === 'validating') {
-                    $this->runStageValidating($job, $options, $counters, $stageState, $warnings);
+                    $remaining = $budgetSeconds - (microtime(true) - $startTime);
+                    $done = $this->runStageValidating($job, $options, $counters, $stageState, $warnings, max(2.0, $remaining));
+                    if (!$done) {
+                        break; // Yield slice
+                    }
                     break;
                 } elseif ($stage === 'completed') {
                     break;
@@ -349,6 +353,35 @@ class JobWorker
         if ($stageState['scanner']['status'] === 'completed' || $stageState['scanner']['status'] === 'partial') {
             Logger::info("Scanning completed with {$acc['eligible_files']} eligible files (" . size_format($acc['eligible_bytes']) . ").", $job['job_id'], 'scanning');
 
+            // Require 64-bit PHP for multi-GB backups (>= 2 GB)
+            if (PHP_INT_SIZE < 8 && (float) $acc['eligible_bytes'] >= 2147483648.0) {
+                $job['status'] = 'failed';
+                $job['error_code'] = '64bit_php_required';
+                $job['error_message'] = __('64-bit PHP is required to create backups 2 GB or larger.', 'wp-backup-migrator');
+                $job['completed_at'] = gmdate('Y-m-d H:i:s');
+                Logger::error($job['error_message'], $job['job_id'], 'scanning');
+                return true;
+            }
+
+            // Check available disk space before proceeding
+            if (function_exists('disk_free_space')) {
+                $packageDir = PackageManager::getPackageDirectory();
+                $freeBytes = @disk_free_space($packageDir);
+                $requiredBytes = (float) $acc['eligible_bytes'] + (50 * 1048576);
+                if ($freeBytes !== false && (float) $freeBytes < $requiredBytes) {
+                    $job['status'] = 'failed';
+                    $job['error_code'] = 'insufficient_disk_space';
+                    $job['error_message'] = sprintf(
+                        __('Insufficient disk space (%1$s free, %2$s recommended).', 'wp-backup-migrator'),
+                        size_format((float) $freeBytes),
+                        size_format($requiredBytes)
+                    );
+                    $job['completed_at'] = gmdate('Y-m-d H:i:s');
+                    Logger::error($job['error_message'], $job['job_id'], 'scanning');
+                    return true;
+                }
+            }
+
             $includeDb = ($job['type'] === 'full' || $job['type'] === 'database');
             if ($includeDb) {
                 $job['stage'] = 'database_export';
@@ -464,6 +497,7 @@ class JobWorker
                 'tables'                 => isset($options['tables']) ? (array) $options['tables'] : [],
                 'custom_exclusions'      => isset($options['custom_exclusions']) ? (array) $options['custom_exclusions'] : [],
                 'use_default_exclusions' => isset($options['use_default_exclusions']) ? (bool) $options['use_default_exclusions'] : true,
+                'skip_full_validation'   => true,
             ];
 
             $archiveState = ArchiveState::createInitialState($job['job_id'], $job['user_id'], $archiveOptions);
@@ -476,11 +510,11 @@ class JobWorker
                     'completed_tables'     => isset($counters['tables_processed']) ? $counters['tables_processed'] : 0,
                     'total_rows_exported'  => isset($counters['rows_exported']) ? $counters['rows_exported'] : 0,
                 ];
-                $archiveState['phase'] = 'database';
             }
 
             $stageState['archive'] = $archiveState;
-            Logger::info("Archive packaging started (compression: {$archiveOptions['compression']}).", $job['job_id'], 'archive_build');
+            $stageState['last_logged_pct'] = 0;
+            Logger::info("Archive packaging started (format: wbma, compression: {$archiveOptions['compression']}).", $job['job_id'], 'archive_build');
         }
 
         $rootPath = !empty($options['root_path']) && is_dir($options['root_path']) ? wp_normalize_path($options['root_path']) : wp_normalize_path(ABSPATH);
@@ -516,25 +550,45 @@ class JobWorker
             return true;
         }
 
-        // Calculate progress in archive build stage
+        // Calculate progress in archive build stage (by bytes when known, fallback to file count)
+        $bytesTotal = isset($counters['bytes_total']) ? (float) $counters['bytes_total'] : 0.0;
+        $bytesDone = (float) $counters['bytes_processed'];
         $filesTotal = max(1, (int) $counters['files_total']);
         $filesDone = (int) $counters['files_processed'];
-        $fileFraction = min(1.0, $filesDone / $filesTotal);
+        $fraction = $bytesTotal > 0 ? min(1.0, $bytesDone / $bytesTotal) : min(1.0, $filesDone / $filesTotal);
+
         if ($job['type'] === 'database') {
-            $job['progress_percent'] = 70.0 + ($fileFraction * 25.0);
+            $job['progress_percent'] = 70.0 + ($fraction * 25.0);
         } elseif ($job['type'] === 'files') {
-            $job['progress_percent'] = 30.0 + ($fileFraction * 65.0);
+            $job['progress_percent'] = 30.0 + ($fraction * 65.0);
         } else {
-            $job['progress_percent'] = 50.0 + ($fileFraction * 45.0);
+            $job['progress_percent'] = 50.0 + ($fraction * 45.0);
+        }
+
+        $pctStep = (int) (floor($fraction * 10) * 10);
+        $lastLogged = isset($stageState['last_logged_pct']) ? (int) $stageState['last_logged_pct'] : 0;
+        if ($pctStep >= ($lastLogged + 10) && $pctStep < 100) {
+            $stageState['last_logged_pct'] = $pctStep;
+            Logger::info(
+                sprintf(
+                    'Archive packaging %d%% (%d/%d files, %s).',
+                    $pctStep,
+                    $filesDone,
+                    $filesTotal,
+                    size_format($bytesDone)
+                ),
+                $job['job_id'],
+                'archive_build'
+            );
         }
 
         return false;
     }
 
     /**
-     * Stage 5: Integrity validation and package registration.
+     * Stage 5: Time-sliced integrity validation and package registration.
      */
-    private function runStageValidating(array &$job, array &$options, array &$counters, array &$stageState, array &$warnings)
+    private function runStageValidating(array &$job, array &$options, array &$counters, array &$stageState, array &$warnings, $budgetSeconds = 15.0)
     {
         $arcState = $stageState['archive'];
         $archiveFile = isset($arcState['archive_file']) ? $arcState['archive_file'] : '';
@@ -545,10 +599,21 @@ class JobWorker
             $job['error_message'] = __('Generated archive package file was not found on server.', 'wp-backup-migrator');
             $job['completed_at'] = gmdate('Y-m-d H:i:s');
             Logger::error($job['error_message'], $job['job_id'], 'validating');
-            return;
+            return true;
         }
 
-        $validation = ArchiveValidator::validate($archiveFile, $arcState);
+        if (!isset($stageState['validate_cursor']) || !is_array($stageState['validate_cursor'])) {
+            $stageState['validate_cursor'] = [];
+        }
+
+        $validation = ArchiveValidator::validateSlice($archiveFile, $stageState['validate_cursor'], $arcState, $budgetSeconds);
+
+        if (empty($validation['done'])) {
+            $vOffset = isset($validation['stats']['offset']) ? (float) $validation['stats']['offset'] : 0.0;
+            $vTotal = max(1.0, isset($validation['stats']['manifest_offset']) ? (float) $validation['stats']['manifest_offset'] : 1.0);
+            $job['progress_percent'] = 95.0 + min(4.9, ($vOffset / $vTotal) * 4.9);
+            return false;
+        }
 
         if (!$validation['valid']) {
             $job['status'] = 'failed';
@@ -560,11 +625,12 @@ class JobWorker
             $job['completed_at'] = gmdate('Y-m-d H:i:s');
             Logger::error($job['error_message'], $job['job_id'], 'validating');
             @unlink($archiveFile);
-            return;
+            return true;
         }
 
         // Package verified! Generate package_id and register in wp_wbm_packages
-        Logger::info("Archive integrity and SHA-256 checksum verified ({$arcState['package_hash']}).", $job['job_id'], 'validating');
+        $fingerprint = !empty($arcState['package_fingerprint']) ? $arcState['package_fingerprint'] : ($arcState['package_hash'] ?? '');
+        Logger::info("Archive chunk integrity, manifest, and footer verified (fingerprint: {$fingerprint}).", $job['job_id'], 'validating');
         $packageId = bin2hex(random_bytes(16));
         $fileSize = (int) filesize($archiveFile);
         $fileName = basename($archiveFile);
@@ -577,7 +643,7 @@ class JobWorker
             'file_name'  => $fileName,
             'file_path'  => $archiveFile,
             'file_size'  => $fileSize,
-            'checksum'   => $arcState['package_hash'],
+            'checksum'   => $fingerprint,
             'manifest'   => $arcState['manifest'],
             'is_valid'   => 1,
             'user_id'    => $job['user_id'],
@@ -590,7 +656,7 @@ class JobWorker
             $job['error_message'] = __('Failed to register completed package in database.', 'wp-backup-migrator');
             $job['completed_at'] = gmdate('Y-m-d H:i:s');
             Logger::error($job['error_message'], $job['job_id'], 'validating');
-            return;
+            return true;
         }
 
         // Successful completion!
@@ -619,6 +685,8 @@ class JobWorker
                 Logger::warning("Retention cleanup encountered error: " . $retentionEx->getMessage(), $job['job_id'], 'retention');
             }
         }
+
+        return true;
     }
 
     /**
@@ -648,19 +716,23 @@ class JobWorker
             @unlink($stageState['sql_file']);
         }
 
-        // Delete .part archive file if present
+        // Delete .part and intermediate archive files if present
         $storageDir = Schema::ensureStorageDirectory();
-        $partFile = $storageDir . '/packages/wbm_backup_' . $jobId . '.zip.part';
-        if (file_exists($partFile)) {
-            @unlink($partFile);
-        }
-
-        // Also check default archive naming in ArchiveEngine
         $packageDir = PackageManager::getPackageDirectory();
         $siteName = sanitize_file_name(get_bloginfo('name') ?: 'site');
-        $altPartFile = $packageDir . '/wbm_backup_' . $siteName . '_' . $jobId . '.zip.part';
-        if (file_exists($altPartFile)) {
-            @unlink($altPartFile);
+        $candidates = [
+            $storageDir . '/packages/wbm_backup_' . $jobId . '.zip.part',
+            $storageDir . '/packages/wbm_backup_' . $jobId . '.wbma.part',
+            $packageDir . '/wbm_backup_' . $jobId . '.wbma.part',
+            $packageDir . '/scan_' . $jobId . '.idx',
+            $packageDir . '/entries_' . $jobId . '.jsonl',
+            $packageDir . '/manifest_' . $jobId . '.tmp',
+            $packageDir . '/wbm_backup_' . $siteName . '_' . $jobId . '.zip.part',
+        ];
+        foreach ($candidates as $cand) {
+            if (file_exists($cand)) {
+                @unlink($cand);
+            }
         }
 
         // Clean up restore staging if present

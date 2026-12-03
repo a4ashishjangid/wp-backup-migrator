@@ -2,7 +2,6 @@
 
 namespace WBM\Archive;
 
-use ZipArchive;
 use WBM\Scanner\ExclusionEngine;
 use WBM\Database\DatabaseExporter;
 use WBM\Database\ExportState;
@@ -12,12 +11,14 @@ defined('ABSPATH') || exit;
 /**
  * Archive packaging engine for WP Backup & Migrator.
  *
- * Implements ADR-007 native ZipArchive time-sliced creation, combining
- * Batch 2 file scanner/exclusion engine and Batch 3 streaming database exporter
- * into a verified, self-contained backup package with manifest.json.
+ * Uses the native append-only, chunked .wbma format via WbmArchiveWriter,
+ * disk-backed scan indexing, and time-sliced execution bounded inside both
+ * directory/file iteration and 1 MiB chunk loops.
  */
 class ArchiveEngine
 {
+    const MAX_RECOVERY_RESTARTS = 3;
+
     /**
      * Canonical WordPress root path with trailing slash removed.
      *
@@ -75,7 +76,6 @@ class ArchiveEngine
             @mkdir($dir, 0755, true);
         }
 
-        // Multi-layer protection
         $htaccess = $dir . '/.htaccess';
         if (!file_exists($htaccess)) {
             @file_put_contents($htaccess, "Deny from all\n<Files \"*\">\nOrder Deny,Allow\nDeny from all\n</Files>\n");
@@ -106,7 +106,7 @@ class ArchiveEngine
      * Execute a bounded execution slice of the archive packaging process.
      *
      * @param array $state         Archive state array reference (from ArchiveState).
-     * @param float $budgetSeconds Best-effort slice execution budget (15–20s, default 15.0).
+     * @param float $budgetSeconds Best-effort slice execution budget (default 15.0).
      * @return array Updated archive state.
      */
     public function executeSlice(array &$state, $budgetSeconds = 15.0)
@@ -125,19 +125,21 @@ class ArchiveEngine
         $packageDir = self::getPackageDirectory();
         $token = $state['token'];
 
-        // Ensure target files are established
         if (empty($state['archive_file'])) {
-            $state['archive_file'] = $packageDir . '/wbm_backup_' . $token . '.zip';
+            $state['archive_file'] = $packageDir . '/wbm_backup_' . $token . '.wbma';
         }
         if (empty($state['part_file'])) {
-            $state['part_file'] = $packageDir . '/wbm_backup_' . $token . '.zip.part';
+            $state['part_file'] = $packageDir . '/wbm_backup_' . $token . '.wbma.part';
+        }
+        if (empty($state['scan_index_file'])) {
+            $state['scan_index_file'] = $packageDir . '/scan_' . $token . '.idx';
         }
         if (empty($state['sql_file']) && !empty($state['include_database'])) {
             $state['sql_file'] = DatabaseExporter::getExportDirectory() . '/' . $token . '.sql';
         }
 
         $entriesLog = $packageDir . '/entries_' . $token . '.jsonl';
-        $activeZipFile = $state['part_file'];
+        $activePartFile = $state['part_file'];
 
         try {
             // =========================================================================
@@ -146,37 +148,47 @@ class ArchiveEngine
             if ($state['phase'] === 'init') {
                 $this->initExclusionEngine($state);
 
+                $initRes = WbmArchiveWriter::initializeArchive($activePartFile);
+                if (empty($initRes['ok'])) {
+                    $state['status'] = 'failed';
+                    $state['partial_reason'] = $initRes['error'] ?: 'wbma_init_failed';
+                    return $state;
+                }
+                $state['archive_offset'] = (int) $initRes['offset'];
+                $state['last_frame_offset'] = 0;
+                $state['last_frame_type'] = 0;
+                $state['last_frame_crc32b'] = '';
+
                 if (!empty($state['include_database'])) {
                     $state['phase'] = 'database';
-                    $state['db_state'] = ExportState::createInitialState(
-                        $token,
-                        $state['user_id'],
-                        $state['selected_tables'],
-                        $state['sql_file']
-                    );
+                    if (empty($state['db_state'])) {
+                        $state['db_state'] = ExportState::createInitialState(
+                            $token,
+                            $state['user_id'],
+                            $state['selected_tables'],
+                            $state['sql_file']
+                        );
+                    }
                 } elseif (!empty($state['include_files'])) {
-                    $state['phase'] = 'files';
+                    $state['phase'] = 'scan_index';
                 } else {
                     $state['phase'] = 'manifest';
                 }
 
-                $elapsed = microtime(true) - $startTime;
-                if ($elapsed >= $budget) {
+                if ((microtime(true) - $startTime) >= $budget) {
                     return $state;
                 }
             }
 
             // =========================================================================
-            // Phase 2: Database Export (Batch 3 Integration)
+            // Phase 2: Database Export & Streaming into .wbma
             // =========================================================================
             if ($state['phase'] === 'database') {
                 while ($state['db_state']['status'] !== 'completed' && $state['db_state']['status'] !== 'failed') {
                     $elapsed = microtime(true) - $startTime;
                     if ($elapsed >= $budget) {
-                        $state['elapsed_seconds'] += $elapsed;
                         return $state;
                     }
-
                     $remainingBudget = max(2.0, $budget - $elapsed);
                     $this->databaseExporter->executeSlice($state['db_state'], $remainingBudget);
                 }
@@ -187,7 +199,6 @@ class ArchiveEngine
                     return $state;
                 }
 
-                // Verify completed SQL export file
                 $sqlPath = $state['sql_file'];
                 if (!file_exists($sqlPath) || filesize($sqlPath) <= 0) {
                     $state['status'] = 'failed';
@@ -196,289 +207,517 @@ class ArchiveEngine
                 }
 
                 $sqlSize = (int) filesize($sqlPath);
-                $sqlHash = hash_file('sha256', $sqlPath);
+                if (empty($state['db_meta'])) {
+                    $state['db_meta'] = [
+                        'size_bytes'   => $sqlSize,
+                        'sha256'       => ($sqlSize <= (10 * 1048576)) ? hash_file('sha256', $sqlPath) : '',
+                        'tables_count' => (int) $state['db_state']['completed_tables'],
+                        'rows_count'   => (int) $state['db_state']['total_rows_exported'],
+                    ];
+                }
 
-                $state['db_meta'] = [
-                    'entry_name'   => 'database.sql',
-                    'size_bytes'   => $sqlSize,
-                    'sha256'       => $sqlHash,
-                    'tables_count' => (int) $state['db_state']['completed_tables'],
-                    'rows_count'   => (int) $state['db_state']['total_rows_exported'],
-                ];
-
-                // Add database.sql to ZIP archive
-                $zip = new ZipArchive();
-                $zipRes = $zip->open($activeZipFile, ZipArchive::CREATE);
-                if ($zipRes !== true) {
-                    $state['status'] = 'failed';
-                    $state['partial_reason'] = "zip_open_failed_code_{$zipRes}";
+                if (!$this->recoverPartFile($state, $activePartFile)) {
                     return $state;
                 }
 
-                $addedSql = $zip->addFile($sqlPath, 'database.sql');
-                if ($addedSql) {
-                    if ($state['compression'] === 'store') {
-                        $zip->setCompressionName('database.sql', ZipArchive::CM_STORE);
-                    } else {
-                        $zip->setCompressionName('database.sql', ZipArchive::CM_DEFAULT);
+                $outFp = @fopen($activePartFile, 'r+b');
+                $sqlFp = @fopen($sqlPath, 'rb');
+                if (!$outFp || !$sqlFp) {
+                    if ($outFp) @fclose($outFp);
+                    if ($sqlFp) @fclose($sqlFp);
+                    $state['status'] = 'failed';
+                    $state['partial_reason'] = 'unable_to_open_db_stream_handles';
+                    return $state;
+                }
+
+                try {
+                    @fseek($outFp, (int) $state['archive_offset']);
+                    $expectedChunks = (int) ceil($sqlSize / WbmArchiveWriter::DEFAULT_CHUNK_SIZE);
+
+                    if (empty($state['db_header_written'])) {
+                        if (!WbmArchiveWriter::writeStreamStart($outFp, WbmArchiveWriter::RECORD_DB_START, 0, 0, $sqlSize, $expectedChunks, '', $state)) {
+                            $state['status'] = 'failed';
+                            $state['partial_reason'] = 'wbma_db_start_write_failed';
+                            return $state;
+                        }
+                        $state['db_header_written'] = true;
+                        $state['db_offset'] = 0;
+                        $state['db_chunks'] = 0;
                     }
+
+                    @fseek($sqlFp, (int) $state['db_offset']);
+                    $allowCompress = ($state['compression'] !== 'store');
+
+                    while ((int) $state['db_offset'] < $sqlSize) {
+                        if ((microtime(true) - $startTime) >= $budget) {
+                            @fflush($outFp);
+                            return $state;
+                        }
+
+                        $chunk = @fread($sqlFp, WbmArchiveWriter::DEFAULT_CHUNK_SIZE);
+                        if ($chunk === false || $chunk === '') {
+                            $state['status'] = 'failed';
+                            $state['partial_reason'] = 'sql_read_failed_mid_stream';
+                            return $state;
+                        }
+
+                        if (!WbmArchiveWriter::writeChunk($outFp, (int) $state['db_chunks'], $chunk, $allowCompress, $state)) {
+                            $state['status'] = 'failed';
+                            $state['partial_reason'] = 'wbma_db_chunk_write_failed';
+                            return $state;
+                        }
+
+                        $state['db_chunks']++;
+                        $state['db_offset'] += strlen($chunk);
+                    }
+
+                    if (!WbmArchiveWriter::writeStreamEnd($outFp, WbmArchiveWriter::RECORD_DB_END, (int) $state['db_chunks'], $sqlSize, $state)) {
+                        $state['status'] = 'failed';
+                        $state['partial_reason'] = 'wbma_db_end_write_failed';
+                        return $state;
+                    }
+                    @fflush($outFp);
+                } finally {
+                    @fclose($sqlFp);
+                    @fclose($outFp);
                 }
-                if (!$zip->close()) {
-                    $zipStatus = method_exists($zip, 'getStatusString') ? $zip->getStatusString() : 'unknown';
+
+                $state['phase'] = !empty($state['include_files']) ? 'scan_index' : 'manifest';
+            }
+
+            // =========================================================================
+            // Phase 2b: Disk-Backed File Scan Index (Bounded Inside Directory Loop)
+            // =========================================================================
+            if ($state['phase'] === 'scan_index') {
+                $this->initExclusionEngine($state);
+                $idxPath = $state['scan_index_file'];
+                $idxFp = @fopen($idxPath, 'ab');
+                if (!$idxFp) {
                     $state['status'] = 'failed';
-                    $state['partial_reason'] = "zip_close_failed_db: {$zipStatus}";
+                    $state['partial_reason'] = 'unable_to_open_scan_index';
                     return $state;
                 }
 
-                // Append database.sql to entries index
-                $dbEntry = json_encode([
-                    'name'   => 'database.sql',
-                    'size'   => $sqlSize,
-                    'sha256' => $sqlHash,
-                ]) . "\n";
-                file_put_contents($entriesLog, $dbEntry, FILE_APPEND);
+                $idxBuf = '';
+                try {
+                    while (!empty($state['queue']) || !empty($state['scan_dir_cursor'])) {
+                        if ((microtime(true) - $startTime) >= $budget) {
+                            break;
+                        }
 
-                // Advance to next phase
-                if (!empty($state['include_files'])) {
+                        if (!empty($state['scan_dir_cursor'])) {
+                            $relDir = $state['scan_dir_cursor']['dir'];
+                            $entryOffset = (int) $state['scan_dir_cursor']['offset'];
+                            $state['scan_dir_cursor'] = null;
+                        } else {
+                            $relDir = array_pop($state['queue']);
+                            $entryOffset = 0;
+                        }
+
+                        $fullDir = $relDir === '' ? $this->rootPath : $this->rootPath . '/' . $relDir;
+                        if (!is_dir($fullDir) || !is_readable($fullDir)) {
+                            ArchiveState::addWarning($state['warnings'], 'unreadable_directories', $relDir ?: '/');
+                            continue;
+                        }
+
+                        $children = @scandir($fullDir);
+                        if ($children === false) {
+                            ArchiveState::addWarning($state['warnings'], 'unreadable_directories', $relDir ?: '/');
+                            continue;
+                        }
+
+                        $childEntries = array_values(array_diff($children, ['.', '..']));
+                        if ($entryOffset === 0 && $relDir !== '') {
+                            $normDir = ltrim(str_replace('\\', '/', $relDir), '/');
+                            $idxBuf .= "D\t" . $normDir . "\n";
+                        }
+
+                        $totalEntries = count($childEntries);
+                        for ($i = $entryOffset; $i < $totalEntries; $i++) {
+                            if (($i % 50 === 0) && (microtime(true) - $startTime) >= $budget) {
+                                $state['scan_dir_cursor'] = ['dir' => $relDir, 'offset' => $i];
+                                break 2;
+                            }
+
+                            $entry = $childEntries[$i];
+                            $entryRelPath = $relDir === '' ? $entry : $relDir . '/' . $entry;
+                            $entryFullPath = $fullDir . '/' . $entry;
+
+                            if (is_link($entryFullPath)) {
+                                ArchiveState::addWarning($state['warnings'], 'skipped_symlink', $entryRelPath);
+                                continue;
+                            }
+
+                            if (is_dir($entryFullPath)) {
+                                if ($this->exclusionEngine->isExcludedDirectory($entryRelPath)) {
+                                    continue;
+                                }
+                                $state['queue'][] = $entryRelPath;
+                            } elseif (is_file($entryFullPath)) {
+                                if ($this->exclusionEngine->isExcludedFile($entryRelPath, $entry)) {
+                                    continue;
+                                }
+                                $zipEntryName = ltrim(str_replace('\\', '/', $entryRelPath), '/');
+                                if (!WbmArchiveReader::isSafeRelativePath($zipEntryName)) {
+                                    continue;
+                                }
+                                $idxBuf .= "F\t" . $zipEntryName . "\n";
+                            }
+                        }
+
+                        if (strlen($idxBuf) >= 32768) {
+                            WbmArchiveWriter::writeAll($idxFp, $idxBuf);
+                            $idxBuf = '';
+                        }
+                    }
+
+                    if ($idxBuf !== '') {
+                        WbmArchiveWriter::writeAll($idxFp, $idxBuf);
+                    }
+                    @fflush($idxFp);
+                } finally {
+                    @fclose($idxFp);
+                }
+
+                if (empty($state['queue']) && empty($state['scan_dir_cursor'])) {
                     $state['phase'] = 'files';
+                    $state['idx_offset'] = 0;
                 } else {
-                    $state['phase'] = 'manifest';
+                    return $state;
                 }
             }
 
             // =========================================================================
-            // Phase 3: Filesystem Packaging (Batch 2 Integration)
+            // Phase 3: Incremental File Packaging into .wbma.part
             // =========================================================================
             if ($state['phase'] === 'files') {
-                $this->initExclusionEngine($state);
+                if (!$this->recoverPartFile($state, $activePartFile)) {
+                    return $state;
+                }
 
-                $zip = new ZipArchive();
-                $zipRes = $zip->open($activeZipFile, ZipArchive::CREATE);
-                if ($zipRes !== true) {
+                $idxFp = @fopen($state['scan_index_file'], 'rb');
+                $outFp = @fopen($activePartFile, 'r+b');
+                if (!$idxFp || !$outFp) {
+                    if ($idxFp) @fclose($idxFp);
+                    if ($outFp) @fclose($outFp);
                     $state['status'] = 'failed';
-                    $state['partial_reason'] = "zip_open_failed_code_{$zipRes}";
+                    $state['partial_reason'] = 'unable_to_open_files_phase_handles';
                     return $state;
                 }
 
                 $entriesBuffer = '';
-                $sliceFiles = 0;
-                $sliceBytes = 0;
+                $allowCompress = ($state['compression'] !== 'store');
 
-                while (!empty($state['queue'])) {
-                    $elapsed = microtime(true) - $startTime;
-                    if ($elapsed >= $budget || ($sliceFiles >= 500) || ($sliceBytes >= 10485760 && $sliceFiles > 0)) {
-                        break;
-                    }
+                try {
+                    @fseek($idxFp, (int) $state['idx_offset']);
+                    @fseek($outFp, (int) $state['archive_offset']);
 
-                    $relDir = array_pop($state['queue']);
-                    $fullDir = $relDir === '' ? $this->rootPath : $this->rootPath . '/' . $relDir;
-
-                    // Verify directory accessibility
-                    if (!is_dir($fullDir) || !is_readable($fullDir)) {
-                        ArchiveState::addWarning($state['warnings'], 'unreadable_directories', $relDir ?: '/');
-                        continue;
-                    }
-
-                    $children = @scandir($fullDir);
-                    if ($children === false) {
-                        ArchiveState::addWarning($state['warnings'], 'unreadable_directories', $relDir ?: '/');
-                        continue;
-                    }
-
-                    $childEntries = array_diff($children, ['.', '..']);
-
-                    // Handle empty directory
-                    if (empty($childEntries) && $relDir !== '') {
-                        $normDir = str_replace('\\', '/', $relDir);
-                        $zip->addEmptyDir($normDir);
-                        continue;
-                    }
-
-                    foreach ($childEntries as $entry) {
-                        $entryRelPath = $relDir === '' ? $entry : $relDir . '/' . $entry;
-                        $entryFullPath = $fullDir . '/' . $entry;
-
-                        // Symlink Safeguard: Never follow symlinks
-                        if (is_link($entryFullPath)) {
-                            ArchiveState::addWarning($state['warnings'], 'skipped_symlink', $entryRelPath);
-                            continue;
+                    while (true) {
+                        if ((microtime(true) - $startTime) >= $budget) {
+                            break;
                         }
 
-                        // Directory Traversal
-                        if (is_dir($entryFullPath)) {
-                            if ($this->exclusionEngine->isExcludedDirectory($entryRelPath)) {
+                        // Resume an in-progress file stream or read next line from scan index
+                        if (empty($state['in_file_stream'])) {
+                            $line = fgets($idxFp);
+                            if ($line === false) {
+                                // Reached EOF of scan index
+                                $state['idx_offset'] = (int) ftell($idxFp);
+                                $state['phase'] = 'manifest';
+                                break;
+                            }
+                            $state['idx_offset'] = (int) ftell($idxFp);
+                            $line = rtrim($line, "\r\n");
+                            if ($line === '' || strpos($line, "\t") === false) {
                                 continue;
                             }
-                            $state['queue'][] = $entryRelPath;
-                            continue;
-                        }
+                            list($recKind, $relPath) = explode("\t", $line, 2);
 
-                        // File Processing
-                        if (is_file($entryFullPath)) {
-                            // Check exclusions
-                            if ($this->exclusionEngine->isExcludedFile($entryRelPath, $entry)) {
+                            if ($recKind === 'D') {
+                                $fullDir = $this->rootPath . '/' . $relPath;
+                                $mode = is_dir($fullDir) ? (@fileperms($fullDir) & 0777) : 0755;
+                                $mtime = is_dir($fullDir) ? (int) (@filemtime($fullDir) ?: 0) : 0;
+                                if (!WbmArchiveWriter::writeDirRecord($outFp, $relPath, $mode ?: 0755, $mtime, $state)) {
+                                    $state['status'] = 'failed';
+                                    $state['partial_reason'] = 'wbma_dir_write_failed';
+                                    return $state;
+                                }
+                                $state['dir_count']++;
                                 continue;
                             }
 
-                            // Check readability
-                            if (!is_readable($entryFullPath)) {
+                            if ($recKind !== 'F') {
+                                continue;
+                            }
+
+                            $fullPath = $this->rootPath . '/' . $relPath;
+                            if (!is_file($fullPath) || !is_readable($fullPath) || is_link($fullPath)) {
                                 $state['skipped_count']++;
-                                ArchiveState::addWarning($state['warnings'], 'unreadable_file', $entryRelPath);
+                                ArchiveState::addWarning($state['warnings'], 'unreadable_file', $relPath);
                                 continue;
                             }
 
-                            $fileSize = @filesize($entryFullPath);
+                            clearstatcache(true, $fullPath);
+                            $fileSize = @filesize($fullPath);
                             if ($fileSize === false) {
                                 $state['skipped_count']++;
-                                ArchiveState::addWarning($state['warnings'], 'unreadable_file', $entryRelPath);
+                                ArchiveState::addWarning($state['warnings'], 'unreadable_file', $relPath);
                                 continue;
                             }
 
-                            // Normalize relative path in ZIP (forward slashes, no leading slash)
-                            $zipEntryName = ltrim(str_replace('\\', '/', $entryRelPath), '/');
+                            $mode = (@fileperms($fullPath) & 0777) ?: 0644;
+                            $mtime = (int) (@filemtime($fullPath) ?: 0);
+                            $expectedChunks = $fileSize > 0 ? (int) ceil($fileSize / WbmArchiveWriter::DEFAULT_CHUNK_SIZE) : 0;
 
-                            // Path Traversal check
-                            if (strpos($zipEntryName, '../') !== false || strpos($zipEntryName, '..\\') !== false) {
-                                continue;
+                            if (!WbmArchiveWriter::writeStreamStart($outFp, WbmArchiveWriter::RECORD_FILE_START, $mode, $mtime, $fileSize, $expectedChunks, $relPath, $state)) {
+                                $state['status'] = 'failed';
+                                $state['partial_reason'] = 'wbma_file_start_write_failed';
+                                return $state;
                             }
 
-                            // Add file to ZIP archive
-                            $zip->addFile($entryFullPath, $zipEntryName);
+                            $state['in_file_stream'] = true;
+                            $state['current_rel_path'] = $relPath;
+                            $state['current_full_path'] = $fullPath;
+                            $state['current_file_size'] = (int) $fileSize;
+                            $state['current_expected_chunks'] = $expectedChunks;
+                            $state['current_file_offset'] = 0;
+                            $state['current_chunk_index'] = 0;
+                            $state['current_file_chunks'] = 0;
+                            $state['current_file_bytes'] = 0;
+                            $state['current_rolling_sha256'] = hash('sha256', '');
+                        }
 
-                            if ($state['compression'] === 'store') {
-                                $zip->setCompressionName($zipEntryName, ZipArchive::CM_STORE);
-                            } else {
-                                $zip->setCompressionName($zipEntryName, ZipArchive::CM_DEFAULT);
+                        // Stream chunks for the active file
+                        $fileSize = (int) $state['current_file_size'];
+                        $fullPath = $state['current_full_path'];
+                        $relPath = $state['current_rel_path'];
+                        $singlePassShaCtx = ($state['current_file_offset'] === 0)
+                            ? hash_init('sha256')
+                            : null;
+
+                        if ($fileSize > 0) {
+                            $srcFp = @fopen($fullPath, 'rb');
+                            if (!$srcFp) {
+                                $state['status'] = 'failed';
+                                $state['partial_reason'] = 'source_file_open_failed_after_start';
+                                return $state;
                             }
 
-                            $fileHash = hash_file('sha256', $entryFullPath);
+                            try {
+                                if ($state['current_file_offset'] > 0) {
+                                    @fseek($srcFp, (int) $state['current_file_offset']);
+                                }
 
-                            $entriesBuffer .= json_encode([
-                                'name'   => $zipEntryName,
-                                'size'   => (int) $fileSize,
-                                'sha256' => (string) $fileHash,
-                            ]) . "\n";
+                                while ((int) $state['current_file_offset'] < $fileSize) {
+                                    if ((microtime(true) - $startTime) >= $budget) {
+                                        @fflush($outFp);
+                                        if ($entriesBuffer !== '') {
+                                            file_put_contents($entriesLog, $entriesBuffer, FILE_APPEND);
+                                        }
+                                        return $state;
+                                    }
 
-                            $state['processed_files']++;
-                            $state['processed_bytes'] += (float) $fileSize;
-                            $sliceFiles++;
-                            $sliceBytes += (int) $fileSize;
+                                    $remainingBytes = $fileSize - (int) $state['current_file_offset'];
+                                    $readLen = min(WbmArchiveWriter::DEFAULT_CHUNK_SIZE, $remainingBytes);
+                                    $buf = @fread($srcFp, $readLen);
+                                    if ($buf === false || $buf === '') {
+                                        $state['status'] = 'failed';
+                                        $state['partial_reason'] = 'source_file_read_failed_mid_stream';
+                                        return $state;
+                                    }
 
-                            if (strlen($entriesBuffer) >= 32768) {
-                                file_put_contents($entriesLog, $entriesBuffer, FILE_APPEND);
-                                $entriesBuffer = '';
+                                    if ($singlePassShaCtx !== null) {
+                                        hash_update($singlePassShaCtx, $buf);
+                                    }
+                                    $prevChain = !empty($state['current_rolling_sha256']) ? (string) $state['current_rolling_sha256'] : hash('sha256', '');
+                                    $state['current_rolling_sha256'] = hash('sha256', hex2bin($prevChain) . hash('sha256', $buf, true));
+
+                                    if (!WbmArchiveWriter::writeChunk($outFp, (int) $state['current_chunk_index'], $buf, $allowCompress, $state)) {
+                                        $state['status'] = 'failed';
+                                        $state['partial_reason'] = 'wbma_file_chunk_write_failed';
+                                        return $state;
+                                    }
+
+                                    $len = strlen($buf);
+                                    $state['current_chunk_index']++;
+                                    $state['current_file_chunks']++;
+                                    $state['current_file_offset'] += $len;
+                                    $state['current_file_bytes'] += $len;
+                                    $state['processed_bytes'] += (float) $len;
+                                }
+                            } finally {
+                                @fclose($srcFp);
                             }
                         }
+
+                        if (!WbmArchiveWriter::writeStreamEnd($outFp, WbmArchiveWriter::RECORD_FILE_END, (int) $state['current_file_chunks'], (int) $state['current_file_bytes'], $state)) {
+                            $state['status'] = 'failed';
+                            $state['partial_reason'] = 'wbma_file_end_write_failed';
+                            return $state;
+                        }
+
+                        $entryMeta = [
+                            'name'           => $relPath,
+                            'size'           => $fileSize,
+                            'rolling_sha256' => !empty($state['current_rolling_sha256']) ? (string) $state['current_rolling_sha256'] : hash('sha256', ''),
+                        ];
+                        if ($singlePassShaCtx !== null) {
+                            $entryMeta['sha256'] = hash_final($singlePassShaCtx);
+                        }
+                        $entriesBuffer .= json_encode($entryMeta) . "\n";
+
+                        $state['processed_files']++;
+                        $state['in_file_stream'] = false;
+                        $state['current_rel_path'] = '';
+                        $state['current_full_path'] = '';
+                        $state['current_rolling_sha256'] = '';
+
+                        if (strlen($entriesBuffer) >= 32768) {
+                            file_put_contents($entriesLog, $entriesBuffer, FILE_APPEND);
+                            $entriesBuffer = '';
+                        }
                     }
+
+                    if ($entriesBuffer !== '') {
+                        file_put_contents($entriesLog, $entriesBuffer, FILE_APPEND);
+                    }
+                    @fflush($outFp);
+                } finally {
+                    @fclose($outFp);
+                    @fclose($idxFp);
                 }
 
-                if (!empty($entriesBuffer)) {
-                    file_put_contents($entriesLog, $entriesBuffer, FILE_APPEND);
-                }
-
-                if (!$zip->close()) {
-                    $zipStatus = method_exists($zip, 'getStatusString') ? $zip->getStatusString() : 'unknown';
-                    $state['status'] = 'failed';
-                    $state['partial_reason'] = "zip_close_failed_files: {$zipStatus}";
-                    return $state;
-                }
-
-                if (empty($state['queue'])) {
-                    $state['phase'] = 'manifest';
-                } else {
-                    // Yield slice
-                    $state['elapsed_seconds'] += microtime(true) - $startTime;
+                if ($state['phase'] !== 'manifest') {
                     return $state;
                 }
             }
 
             // =========================================================================
-            // Phase 4: Package Manifest Generation
+            // Phase 4: Streamed Manifest Generation & WBME Footer
             // =========================================================================
             if ($state['phase'] === 'manifest') {
-                $entries = [];
-                if (file_exists($entriesLog)) {
-                    $handle = fopen($entriesLog, 'r');
-                    if ($handle) {
-                        while (($line = fgets($handle)) !== false) {
-                            $line = trim($line);
-                            if (!empty($line)) {
-                                $decoded = json_decode($line, true);
-                                if (is_array($decoded)) {
-                                    $entries[] = $decoded;
+                if (!$this->recoverPartFile($state, $activePartFile)) {
+                    return $state;
+                }
+
+                $baseManifest = ManifestGenerator::generate($state, []);
+                $baseManifest['package']['filesystem']['total_entries'] = (int) $state['processed_files'];
+                $baseJson = wp_json_encode($baseManifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+
+                $manifestTmp = $packageDir . '/manifest_' . $token . '.tmp';
+                $mFp = @fopen($manifestTmp, 'wb');
+                if (!$mFp) {
+                    $state['status'] = 'failed';
+                    $state['partial_reason'] = 'unable_to_open_manifest_temp';
+                    return $state;
+                }
+
+                $entriesCount = 0;
+                try {
+                    $marker = '"entries": []';
+                    $pos = strpos($baseJson, $marker);
+                    if ($pos === false) {
+                        $marker = '"entries":[]';
+                        $pos = strpos($baseJson, $marker);
+                    }
+
+                    if ($pos === false) {
+                        WbmArchiveWriter::writeAll($mFp, $baseJson);
+                    } else {
+                        WbmArchiveWriter::writeAll($mFp, substr($baseJson, 0, $pos) . "\"entries\": [\n");
+                        if (file_exists($entriesLog)) {
+                            $eFp = @fopen($entriesLog, 'rb');
+                            if ($eFp) {
+                                $first = true;
+                                while (($line = fgets($eFp)) !== false) {
+                                    $line = trim($line);
+                                    if ($line === '') continue;
+                                    WbmArchiveWriter::writeAll($mFp, ($first ? '        ' : ",\n        ") . $line);
+                                    $first = false;
+                                    $entriesCount++;
                                 }
+                                @fclose($eFp);
                             }
                         }
-                        fclose($handle);
+                        WbmArchiveWriter::writeAll($mFp, "\n    ]" . substr($baseJson, $pos + strlen($marker)));
                     }
+                    @fflush($mFp);
+                } finally {
+                    @fclose($mFp);
                 }
 
-                $manifest = ManifestGenerator::generate($state, $entries);
-                $manifestJson = wp_json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
-
-                $zip = new ZipArchive();
-                $zipRes = $zip->open($activeZipFile, ZipArchive::CREATE);
-                if ($zipRes !== true) {
+                $manifestJson = @file_get_contents($manifestTmp);
+                @unlink($manifestTmp);
+                if ($manifestJson === false) {
                     $state['status'] = 'failed';
-                    $state['partial_reason'] = "manifest_zip_open_failed_code_{$zipRes}";
+                    $state['partial_reason'] = 'unable_to_read_streamed_manifest';
                     return $state;
                 }
 
-                $zip->addFromString('manifest.json', $manifestJson);
-                $zip->setCompressionName('manifest.json', ZipArchive::CM_DEFAULT);
-                if (!$zip->close()) {
-                    $zipStatus = method_exists($zip, 'getStatusString') ? $zip->getStatusString() : 'unknown';
+                $outFp = @fopen($activePartFile, 'r+b');
+                if (!$outFp) {
                     $state['status'] = 'failed';
-                    $state['partial_reason'] = "zip_close_failed_manifest: {$zipStatus}";
+                    $state['partial_reason'] = 'manifest_wbma_open_failed';
                     return $state;
                 }
 
-                // Save manifest summary in state (without massive entries array)
-                $manifestSummary = $manifest;
+                try {
+                    @fseek($outFp, (int) $state['archive_offset']);
+                    if (!WbmArchiveWriter::writeManifestAndFooter($outFp, $manifestJson, (int) $state['dir_count'], (int) $state['processed_files'], $state)) {
+                        $state['status'] = 'failed';
+                        $state['partial_reason'] = 'wbma_manifest_footer_write_failed';
+                        return $state;
+                    }
+                } finally {
+                    @fclose($outFp);
+                }
+
+                $manifestSummary = $baseManifest;
                 unset($manifestSummary['entries']);
-                $manifestSummary['entries_count'] = count($entries);
+                $manifestSummary['entries_count'] = $entriesCount;
                 $state['manifest'] = $manifestSummary;
-
                 $state['phase'] = 'validating';
             }
 
             // =========================================================================
-            // Phase 5: Post-Creation Integrity Validation
+            // Phase 5: Finalization & Promotion
             // =========================================================================
             if ($state['phase'] === 'validating') {
-                $valResult = ArchiveValidator::validate($activeZipFile, $state);
-                $state['validation_result'] = $valResult;
-
-                if (!$valResult['valid']) {
-                    $state['status'] = 'failed';
-                    $state['partial_reason'] = 'integrity_validation_failed: ' . implode('; ', $valResult['errors']);
-                    return $state;
+                if (!empty($state['skip_full_validation'])) {
+                    $hdrMeta = WbmArchiveReader::readHeaderAndFooter($activePartFile);
+                    if (empty($hdrMeta['valid'])) {
+                        $state['status'] = 'failed';
+                        $state['partial_reason'] = 'footer_verification_failed: ' . ($hdrMeta['error'] ?? 'unknown');
+                        return $state;
+                    }
+                } else {
+                    $valResult = ArchiveValidator::validate($activePartFile, $state);
+                    $state['validation_result'] = $valResult;
+                    if (!$valResult['valid']) {
+                        $state['status'] = 'failed';
+                        $state['partial_reason'] = 'integrity_validation_failed: ' . implode('; ', $valResult['errors']);
+                        return $state;
+                    }
                 }
 
-                // Promote validated .part archive to final .zip atomically
-                if (file_exists($activeZipFile)) {
-                    @rename($activeZipFile, $state['archive_file']);
+                if (file_exists($activePartFile)) {
+                    @rename($activePartFile, $state['archive_file']);
                 }
 
-                // Packaging successfully completed and verified
-                $state['package_hash'] = hash_file('sha256', $state['archive_file']);
-                $state['package_size'] = (int) filesize($state['archive_file']);
+                $state['package_size'] = (int) @filesize($state['archive_file']);
+                // Bounded O(1) structural fingerprint derived from verified manifest/footer metadata (not a whole-archive SHA-256)
+                $state['package_fingerprint'] = hash(
+                    'sha256',
+                    $state['archive_offset'] . '|' . ($state['manifest_offset'] ?? 0) . '|' . $state['dir_count'] . '|' . $state['processed_files'] . '|' . ($state['last_frame_crc32b'] ?? '')
+                );
+                $state['package_hash'] = null;
                 $state['status'] = 'completed';
                 $state['phase'] = 'completed';
 
-                // Cleanup intermediate temporary SQL export file within designated export directory
-                if (!empty($state['sql_file'])) {
-                    $sqlDir = rtrim(realpath(DatabaseExporter::getExportDirectory()), '/\\') . DIRECTORY_SEPARATOR;
-                    $realSql = realpath($state['sql_file']);
-                    if ($realSql && strpos($realSql, $sqlDir) === 0 && is_file($realSql)) {
-                        @unlink($realSql);
-                    }
-                }
-                if (file_exists($entriesLog)) {
-                    $logDir = rtrim(realpath($packageDir), '/\\') . DIRECTORY_SEPARATOR;
-                    $realLog = realpath($entriesLog);
-                    if ($realLog && strpos($realLog, $logDir) === 0 && is_file($realLog)) {
-                        @unlink($realLog);
+                // Cleanup intermediate files
+                foreach ([$state['sql_file'], $state['scan_index_file'], $entriesLog] as $tmpFile) {
+                    if (!empty($tmpFile) && file_exists($tmpFile) && !is_link($tmpFile)) {
+                        @unlink($tmpFile);
                     }
                 }
             }
@@ -487,6 +726,51 @@ class ArchiveEngine
         }
 
         return $state;
+    }
+
+    /**
+     * Recover .wbma.part to last verified checkpoint, or restart cleanly if corrupted.
+     *
+     * @param array  $state
+     * @param string $partFile
+     * @return bool False if unrecoverable (either restarted for next slice or failed after max restarts).
+     */
+    private function recoverPartFile(array &$state, $partFile)
+    {
+        $rec = WbmArchiveWriter::recoverToCheckpoint($partFile, $state);
+        if ($rec['status'] === 'aligned' || $rec['status'] === 'truncated') {
+            return true;
+        }
+
+        $state['restart_count'] = isset($state['restart_count']) ? ((int) $state['restart_count'] + 1) : 1;
+        if ($state['restart_count'] > self::MAX_RECOVERY_RESTARTS) {
+            $state['status'] = 'failed';
+            $state['partial_reason'] = 'recovery_failed_' . ($rec['error'] ?: 'unrecoverable');
+            return false;
+        }
+
+        // Clean restart from init
+        @unlink($partFile);
+        if (!empty($state['scan_index_file']) && file_exists($state['scan_index_file'])) {
+            @unlink($state['scan_index_file']);
+        }
+        $state['phase'] = 'init';
+        $state['queue'] = [''];
+        $state['scan_dir_cursor'] = null;
+        $state['idx_offset'] = 0;
+        $state['archive_offset'] = 0;
+        $state['last_frame_offset'] = 0;
+        $state['last_frame_type'] = 0;
+        $state['last_frame_crc32b'] = '';
+        $state['in_file_stream'] = false;
+        $state['processed_files'] = 0;
+        $state['processed_bytes'] = 0;
+        $state['dir_count'] = 0;
+        $state['db_header_written'] = false;
+        $state['db_offset'] = 0;
+        $state['db_chunks'] = 0;
+
+        return false;
     }
 
     /**

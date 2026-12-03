@@ -1,6 +1,6 @@
 # WP Backup & Migrator
 
-**Stable Version:** `0.0.1`  
+**Stable Version:** `0.0.2`  
 **Author:** Aashish Kumar Jangid  
 **Requires WordPress:** `5.9+`  
 **Requires PHP:** `7.4+`  
@@ -133,6 +133,12 @@ wp eval-file tests/test-batch-3.php --path="/path/to/wordpress"
 ---
 
 ## Changelog
+
+### 0.0.2
+- Added native append-only chunked `.wbma` archive format (`WbmArchiveWriter`, `WbmArchiveReader`) with 1 MiB chunking, CRC32b chunk validation, bounded rolling SHA-256 verification, and crash-safe checkpoint recovery for multi-GB backups while preserving legacy `.zip` restore compatibility.
+- Updated standalone installer (`wbm_installer_*.php`) for `.wbma` validation, URL auto-detection, and time-sliced file extraction.
+- Time-sliced post-extraction `file_sync` and staging cleanup (`cleanupStagingSlice`) with live progress counters (`files_processed`, `bytes_processed`) and duplicate-key (`REPLACE INTO`) resilience in `SqlImporter`.
+- Added `wp-admin` orphan/migration file detection notice and in-plugin cleanup panel (`GET /system/orphans`, `POST /system/orphans/cleanup`).
 
 ### 0.0.1
 - Time-sliced background backup orchestration (`JobWorker`, `BackgroundRunner`, `JobManager`) with `JobLock` concurrency protection.

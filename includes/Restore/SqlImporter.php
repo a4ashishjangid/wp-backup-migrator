@@ -287,6 +287,11 @@ class SqlImporter
                                 }
 
                                 $result = $wpdb->query($rawSql);
+                                if ($result === false && stripos((string) $wpdb->last_error, 'Duplicate entry') !== false && preg_match('/^INSERT\s+INTO\s+/i', $rawSql)) {
+                                    Logger::warning("Duplicate key encountered during SQL import ({$wpdb->last_error}); retrying with REPLACE INTO.", $jobId, 'database_import');
+                                    $replaceSql = preg_replace('/^INSERT\s+INTO\s+/i', 'REPLACE INTO ', $rawSql, 1);
+                                    $result = $wpdb->query($replaceSql);
+                                }
                                 if ($result === false) {
                                     $dbError = $wpdb->last_error;
                                     Logger::error("Database import error: {$dbError}", $jobId, 'database_import', [

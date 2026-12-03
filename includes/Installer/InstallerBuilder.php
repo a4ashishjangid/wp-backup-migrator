@@ -117,6 +117,16 @@ class InstallerBuilder
             $templateContent
         );
 
+        // Embed shared WbmArchiveReader without duplicating logic
+        $readerPath = dirname(__DIR__) . '/Archive/WbmArchiveReader.php';
+        if (file_exists($readerPath)) {
+            $readerCode = (string) file_get_contents($readerPath);
+            $readerCode = preg_replace('/^<\?php\s*/', '', $readerCode);
+            $readerCode = preg_replace('/^\s*namespace\s+[^;]+;\s*/m', '', $readerCode);
+            $readerCode = preg_replace('/^\s*defined\([^\n]+\)\s*\|\|\s*exit;\s*/m', '', $readerCode);
+            $installerSource = str_replace('/* {{WBM_ARCHIVE_READER}} */', $readerCode, $installerSource);
+        }
+
         $fileName = self::getInstallerFileName($packageId ?: '', (string) ($accessToken ?? ''));
 
         return [

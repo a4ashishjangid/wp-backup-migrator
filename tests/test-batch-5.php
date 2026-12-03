@@ -488,22 +488,23 @@ class Batch5TestSuite
 
         // Inspect ZIP package to verify database.sql exists
         $rawPackage = PackageManager::getRawPackage($state['package_id']);
-        $zip = new ZipArchive();
-        $openRes = $zip->open($rawPackage['file_path'], ZipArchive::RDONLY);
+        $inspect = \WBM\Archive\WbmArchiveReader::inspectEntries($rawPackage['file_path']);
         $this->assert(
-            'Generated database package ZIP is valid and contains database.sql',
-            $openRes === true && $zip->statName('database.sql') !== false,
-            'database.sql must be present in package'
+            'Generated database package WBMA is valid and contains database stream',
+            !empty($inspect['valid']) && !empty($inspect['has_database']),
+            'database stream must be present in package'
         );
 
-        if ($openRes === true) {
-            $sqlContent = $zip->getFromName('database.sql');
+        if (!empty($inspect['valid'])) {
+            $tmpSql = sys_get_temp_dir() . '/wbm_b5_sql_' . bin2hex(random_bytes(4)) . '.sql';
+            $dbRes = \WBM\Archive\WbmArchiveReader::extractDatabaseSql($rawPackage['file_path'], $tmpSql);
+            $sqlContent = !empty($dbRes['success']) && file_exists($tmpSql) ? file_get_contents($tmpSql) : '';
+            @unlink($tmpSql);
             $this->assert(
                 'database.sql in package contains test table data',
                 strpos($sqlContent, 'Batch 5 Test Row 1') !== false,
                 'SQL dump must contain table data'
             );
-            $zip->close();
         }
     }
 
@@ -587,18 +588,14 @@ class Batch5TestSuite
         );
 
         $rawPackage = PackageManager::getRawPackage($state['package_id']);
-        $zip = new ZipArchive();
-        $res = $zip->open($rawPackage['file_path'], ZipArchive::RDONLY);
+        $inspect = \WBM\Archive\WbmArchiveReader::inspectEntries($rawPackage['file_path']);
+        $manifest = \WBM\Archive\WbmArchiveReader::readManifest($rawPackage['file_path']);
 
         $this->assert(
-            'Full backup ZIP contains both database.sql and manifest.json',
-            $res === true && $zip->statName('database.sql') !== false && $zip->statName('manifest.json') !== false,
-            'Full backup package must contain database.sql and manifest.json'
+            'Full backup WBMA contains both database stream and manifest.json',
+            !empty($inspect['valid']) && !empty($inspect['has_database']) && is_array($manifest),
+            'Full backup package must contain database stream and manifest.json'
         );
-
-        if ($res === true) {
-            $zip->close();
-        }
     }
 
     private function testPackageManagementAndBoundaries()

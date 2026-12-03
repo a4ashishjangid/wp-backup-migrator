@@ -205,21 +205,22 @@ class Batch4TestSuite
         $this->assert(
             'Archive engine completes package build successfully',
             $state['status'] === 'completed' && file_exists($state['archive_file']),
-            'Status must be completed and ZIP file must exist'
+            'Status must be completed and .wbma file must exist'
         );
 
-        $zip = new ZipArchive();
-        $res = $zip->open($state['archive_file'], ZipArchive::RDONLY);
+        $hdrMeta = \WBM\Archive\WbmArchiveReader::readHeaderAndFooter($state['archive_file']);
         $this->assert(
-            'ZipArchive opens generated backup package successfully',
-            $res === true,
-            'ZIP must be openable'
+            'WbmArchiveReader opens generated backup package successfully',
+            !empty($hdrMeta['valid']),
+            'WBMA header and footer must be valid'
         );
 
-        if ($res === true) {
+        if (!empty($hdrMeta['valid'])) {
             // Verify extracted files and byte fidelity
-            $zip->extractTo($this->restoreDir);
-            $zip->close();
+            $extCursor = [];
+            do {
+                $extRes = \WBM\Archive\WbmArchiveReader::extractSlice($state['archive_file'], $this->restoreDir, $extCursor, 10.0);
+            } while (!empty($extRes['success']) && empty($extRes['done']));
 
             $this->assert(
                 'Extracted file1.txt matches exact content',
@@ -316,19 +317,21 @@ class Batch4TestSuite
             'Archive build must succeed with DB export'
         );
 
-        $zip = new ZipArchive();
-        $openRes = $zip->open($state['archive_file'], ZipArchive::RDONLY);
+        $inspect = \WBM\Archive\WbmArchiveReader::inspectEntries($state['archive_file']);
 
         $this->assert(
-            'ZIP contains database.sql entry in root',
-            $openRes === true && $zip->statName('database.sql') !== false,
-            'database.sql must exist in ZIP root'
+            'WBMA contains database export stream',
+            !empty($inspect['valid']) && !empty($inspect['has_database']),
+            'Database stream must exist in WBMA archive'
         );
 
-        if ($openRes === true && $zip->statName('database.sql') !== false) {
-            $sqlContent = $zip->getFromName('database.sql');
+        $tmpSqlOut = sys_get_temp_dir() . '/wbm_b4_sql_' . bin2hex(random_bytes(4)) . '.sql';
+        $dbExtract = \WBM\Archive\WbmArchiveReader::extractDatabaseSql($state['archive_file'], $tmpSqlOut);
+        if (!empty($dbExtract['success']) && file_exists($tmpSqlOut)) {
+            $sqlContent = file_get_contents($tmpSqlOut);
+            @unlink($tmpSqlOut);
             $this->assert(
-                'database.sql in ZIP is non-empty and contains CREATE TABLE statement',
+                'database.sql in WBMA is non-empty and contains CREATE TABLE statement',
                 strlen($sqlContent) > 0 && strpos($sqlContent, "CREATE TABLE `{$this->testTable}`") !== false,
                 'SQL dump must contain valid table creation'
             );
@@ -350,8 +353,6 @@ class Batch4TestSuite
                 strpos($sqlContent, 'WBM_TABLE_CREATION_END') !== false,
                 'SQL dump must include ADR-011 schema end marker'
             );
-
-            $zip->close();
         }
 
         // Test missing/empty SQL file rejection
@@ -399,18 +400,14 @@ class Batch4TestSuite
             $engine->executeSlice($state, 10.0);
         }
 
-        $zip = new ZipArchive();
-        $zip->open($state['archive_file'], ZipArchive::RDONLY);
-        $manifestJson = $zip->getFromName('manifest.json');
-        $zip->close();
+        $manifest = \WBM\Archive\WbmArchiveReader::readManifest($state['archive_file']);
+        $manifestJson = $manifest ? wp_json_encode($manifest) : '';
 
         $this->assert(
             'manifest.json exists and is valid JSON',
-            $manifestJson !== false && !empty($manifestJson),
+            is_array($manifest) && !empty($manifestJson),
             'manifest.json must be readable'
         );
-
-        $manifest = json_decode($manifestJson, true);
 
         $this->assert(
             'manifest.json contains required top-level keys',
@@ -475,22 +472,23 @@ class Batch4TestSuite
 
     private function testTamperAndIntegrityValidationFailure()
     {
-        $token = ArchiveState::generateToken();
-        $engine = new ArchiveEngine(null, $this->testDir);
-
-        $state = ArchiveState::createInitialState($token, 1, [
-            'include_files'          => true,
-            'include_database'       => false,
-            'compression'            => 'deflate',
-            'custom_exclusions'      => ['*.log'],
-            'use_default_exclusions' => true,
-        ]);
-
-        while ($state['status'] !== 'completed' && $state['status'] !== 'failed') {
-            $engine->executeSlice($state, 10.0);
-        }
-
-        $origZip = $state['archive_file'];
+        // Build a small legacy ZIP fixture to verify backward-compatible ArchiveValidator ZIP tamper detection
+        $origZip = sys_get_temp_dir() . '/wbm_b4_legacy_' . bin2hex(random_bytes(4)) . '.zip';
+        $file1Hash = hash_file('sha256', $this->testDir . '/file1.txt');
+        $manifest = [
+            'manifest_version' => '1.0.0',
+            'plugin_version'   => defined('WBM_VERSION') ? WBM_VERSION : '0.0.1',
+            'package'          => ['has_database' => false, 'has_files' => true],
+            'entries'          => [
+                ['name' => 'file1.txt', 'size' => filesize($this->testDir . '/file1.txt'), 'sha256' => $file1Hash],
+            ],
+        ];
+        $z = new ZipArchive();
+        $z->open($origZip, ZipArchive::CREATE | ZipArchive::OVERWRITE);
+        $z->addFile($this->testDir . '/file1.txt', 'file1.txt');
+        $z->addFromString('manifest.json', wp_json_encode($manifest));
+        $z->close();
+        $state = ['include_database' => false, 'include_files' => true];
 
         // 1. Test Tampered File Content (Checksum Mismatch)
         $tamperedZip = dirname($origZip) . '/tampered_' . basename($origZip);

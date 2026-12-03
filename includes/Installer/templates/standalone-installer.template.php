@@ -27,6 +27,9 @@ if (PHP_VERSION_ID < 70400) {
 // Configuration placeholder injected by InstallerBuilder
 /* {{WBM_EMBEDDED_CONFIG}} */
 
+// Archive reader injected by InstallerBuilder
+/* {{WBM_ARCHIVE_READER}} */
+
 if (!isset($embeddedConfig) || !is_array($embeddedConfig)) {
     $embeddedConfig = [
         'generator_version' => '0.1.0',
@@ -379,7 +382,7 @@ class WbmStandaloneInstaller
 
         if (is_array($files)) {
             foreach ($files as $file) {
-                if ($file === '.' || $file === '..' || !preg_match('/\.zip$/i', $file)) {
+                if ($file === '.' || $file === '..' || !preg_match('/\.(zip|wbma)$/i', $file)) {
                     continue;
                 }
                 $zipPath = $dir . DIRECTORY_SEPARATOR . $file;
@@ -705,22 +708,39 @@ class WbmStandaloneInstaller
             @mkdir(WBM_STAGING_DIR, 0755, true);
         }
 
-        $zip = new ZipArchive();
-        if ($zip->open($zipPath, ZipArchive::RDONLY) !== true) {
-            throw new \RuntimeException("Failed to open backup ZIP archive.");
-        }
-
         $hasDatabase = false;
-        $sqlEntry = $zip->locateName('database.sql');
-        if ($sqlEntry !== false) {
-            $hasDatabase = true;
-            // Extract database.sql to staging directory
-            $zip->extractTo(WBM_STAGING_DIR, ['database.sql']);
-        }
+        $manifest = null;
 
-        $manifestStr = $zip->getFromName('manifest.json');
-        $manifest = $manifestStr ? json_decode($manifestStr, true) : null;
-        $zip->close();
+        if (class_exists('WbmArchiveReader') && WbmArchiveReader::isWbmaFile($zipPath)) {
+            $manifest = WbmArchiveReader::readManifest($zipPath);
+            $inspect = WbmArchiveReader::inspectEntries($zipPath);
+            if (empty($inspect['valid'])) {
+                throw new \RuntimeException("Failed to inspect .wbma backup archive.");
+            }
+            if (!empty($inspect['has_database'])) {
+                $dbRes = WbmArchiveReader::extractDatabaseSql($zipPath, WBM_STAGING_DIR . '/database.sql');
+                if (empty($dbRes['success'])) {
+                    throw new \RuntimeException("Failed to extract database stream from .wbma archive: " . ($dbRes['error'] ?? 'unknown'));
+                }
+                $hasDatabase = true;
+            }
+        } else {
+            $zip = new ZipArchive();
+            if ($zip->open($zipPath, ZipArchive::RDONLY) !== true) {
+                throw new \RuntimeException("Failed to open backup ZIP archive.");
+            }
+
+            $sqlEntry = $zip->locateName('database.sql');
+            if ($sqlEntry !== false) {
+                $hasDatabase = true;
+                // Extract database.sql to staging directory
+                $zip->extractTo(WBM_STAGING_DIR, ['database.sql']);
+            }
+
+            $manifestStr = $zip->getFromName('manifest.json');
+            $manifest = $manifestStr ? json_decode($manifestStr, true) : null;
+            $zip->close();
+        }
 
         $sourcePrefix = '';
         if (is_array($manifest)) {
@@ -993,6 +1013,61 @@ class WbmStandaloneInstaller
     private function deployExtractFiles(string $zipPath)
     {
         $state = &$_SESSION['wbm_deploy_state'];
+
+        if (class_exists('WbmArchiveReader') && WbmArchiveReader::isWbmaFile($zipPath)) {
+            $targetBase = realpath(WBM_TARGET_DIR) ?: WBM_TARGET_DIR;
+            $manifest = $state['manifest'] ?? null;
+            $manifestHashes = [];
+            $manifestRolling = [];
+            if (is_array($manifest) && !empty($manifest['entries']) && is_array($manifest['entries'])) {
+                foreach ($manifest['entries'] as $me) {
+                    if (isset($me['name'], $me['sha256'])) {
+                        $manifestHashes[$me['name']] = $me['sha256'];
+                    }
+                    if (isset($me['name'], $me['rolling_sha256'])) {
+                        $manifestRolling[$me['name']] = $me['rolling_sha256'];
+                    }
+                }
+            }
+            $wbmaCursor = isset($state['wbma_cursor']) && is_array($state['wbma_cursor']) ? $state['wbma_cursor'] : [];
+            $res = WbmArchiveReader::extractSlice($zipPath, $targetBase, $wbmaCursor, 5.0, [
+                'skip_regex'       => '/(?:^|\/)(?:wbm_backup_[a-f0-9_]+\.(?:zip|wbma)|wbm_installer_.*\.php|\.wbm_installer_done\.lock|\.(?:zip|wbma)\.part)$/i',
+                'manifest_hashes'  => $manifestHashes,
+                'manifest_rolling' => $manifestRolling,
+            ]);
+            if (empty($res['success'])) {
+                throw new \RuntimeException($res['error'] ?? 'Failed to extract .wbma archive.');
+            }
+            $state['wbma_cursor'] = $res['cursor'];
+            $state['files_extracted'] = (int) ($res['cursor']['files_extracted'] ?? 0);
+            $totalFiles = (int) ($res['cursor']['total_entries'] ?? 0);
+            $isDone = !empty($res['done']);
+            $pct = (int) round($res['cursor']['progress_pct'] ?? ($isDone ? 100 : 0));
+            $overallProgress = 50 + round($pct * 0.4);
+            if ($isDone) {
+                $this->logInstaller('INFO', "File extraction completed ({$state['files_extracted']} files deployed).");
+                echo json_encode([
+                    'success'    => true,
+                    'phase'      => 'extract_files',
+                    'done'       => true,
+                    'next_phase' => 'search_replace',
+                    'progress'   => 90,
+                    'message'    => "File extraction complete ({$state['files_extracted']} files deployed). Proceeding to database search & replace...",
+                ]);
+            } else {
+                $this->logInstaller('INFO', "File extraction slice progress: {$pct}% ({$state['files_extracted']}/{$totalFiles} files).");
+                echo json_encode([
+                    'success'    => true,
+                    'phase'      => 'extract_files',
+                    'done'       => false,
+                    'next_phase' => 'extract_files',
+                    'progress'   => $overallProgress,
+                    'message'    => "Extracting files ({$state['files_extracted']} of {$totalFiles} files, {$pct}%)...",
+                ]);
+            }
+            return;
+        }
+
         $zip = new ZipArchive();
         if ($zip->open($zipPath, ZipArchive::RDONLY) !== true) {
             throw new \RuntimeException("Failed to open backup ZIP archive for file extraction.");
@@ -2413,6 +2488,14 @@ class WbmStandaloneInstaller
      */
     private function inspectZipPackage(string $zipPath)
     {
+        if (class_exists('WbmArchiveReader') && WbmArchiveReader::isWbmaFile($zipPath)) {
+            $manifest = WbmArchiveReader::readManifest($zipPath);
+            if (!is_array($manifest) || empty($manifest['manifest_version'])) {
+                return null;
+            }
+            return ['manifest' => $manifest];
+        }
+
         $zip = new ZipArchive();
         if ($zip->open($zipPath, ZipArchive::RDONLY) !== true) {
             return null;
@@ -2435,6 +2518,23 @@ class WbmStandaloneInstaller
      */
     private function validateArchiveEntries(string $zipPath, array $manifest): array
     {
+        if (class_exists('WbmArchiveReader') && WbmArchiveReader::isWbmaFile($zipPath)) {
+            $inspect = WbmArchiveReader::inspectEntries($zipPath);
+            $hasDb = !empty($inspect['has_database']);
+            $filesCount = (int) ($inspect['files_count'] ?? 0);
+            $totalBytes = (int) ($inspect['uncompressed_bytes'] ?? 0);
+            return [
+                'valid'   => !empty($inspect['valid']),
+                'errors'  => $inspect['errors'] ?? [],
+                'summary' => [
+                    'entries_count' => $filesCount,
+                    'total_bytes'   => $totalBytes,
+                    'has_database'  => $hasDb,
+                    'has_files'     => ($filesCount > 0),
+                ],
+            ];
+        }
+
         $errors = [];
         $zip = new ZipArchive();
         if ($zip->open($zipPath, ZipArchive::RDONLY) !== true) {

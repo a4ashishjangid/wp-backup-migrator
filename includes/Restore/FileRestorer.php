@@ -60,6 +60,32 @@ class FileRestorer
         $bytesExtracted = isset($cursor['bytes_extracted']) ? (float) $cursor['bytes_extracted'] : 0.0;
         $extractedList = isset($cursor['extracted_list']) && is_array($cursor['extracted_list']) ? $cursor['extracted_list'] : [];
 
+        $manifestHashes = [];
+        $manifestRolling = [];
+        if (is_array($manifest) && !empty($manifest['entries']) && is_array($manifest['entries'])) {
+            foreach ($manifest['entries'] as $me) {
+                if (isset($me['name'], $me['sha256'])) {
+                    $manifestHashes[$me['name']] = $me['sha256'];
+                }
+                if (isset($me['name'], $me['rolling_sha256'])) {
+                    $manifestRolling[$me['name']] = $me['rolling_sha256'];
+                }
+            }
+        }
+
+        if (\WBM\Archive\WbmArchiveReader::isWbmaFile($zipPath)) {
+            $wbmaCursor = $cursor;
+            $res = \WBM\Archive\WbmArchiveReader::extractSlice($zipPath, $stagingDir, $wbmaCursor, $budgetSeconds, [
+                'skip_regex'       => '/(?:^|\/)(?:wbm_backup_[a-f0-9_]+\.(?:zip|wbma)|wbm_installer_.*\.php|\.wbm_installer_done\.lock|\.(?:zip|wbma)\.part)$/i',
+                'manifest_hashes'  => $manifestHashes,
+                'manifest_rolling' => $manifestRolling,
+            ]);
+            if (empty($res['success'])) {
+                Logger::error($res['error'] ?? 'WBMA extraction failed.', $jobId, 'file_extraction');
+            }
+            return $res;
+        }
+
         $zip = new ZipArchive();
         $res = $zip->open($zipPath, ZipArchive::RDONLY);
         if ($res !== true) {
@@ -73,15 +99,6 @@ class FileRestorer
 
         $startTime = microtime(true);
         $numFiles = $zip->numFiles;
-
-        $manifestHashes = [];
-        if (is_array($manifest) && !empty($manifest['entries']) && is_array($manifest['entries'])) {
-            foreach ($manifest['entries'] as $me) {
-                if (isset($me['name'], $me['sha256'])) {
-                    $manifestHashes[$me['name']] = $me['sha256'];
-                }
-            }
-        }
 
         try {
             while ($entryIndex < $numFiles) {
@@ -264,14 +281,37 @@ class FileRestorer
      */
     public static function syncStagedFiles($jobId, array $extractedList, $destinationRoot = null)
     {
+        $cursor = [];
+        $res = self::syncStagedFilesSlice($jobId, $extractedList, $cursor, $destinationRoot, 0.0);
+        return [
+            'success'      => $res['success'],
+            'synced_count' => $res['synced_count'],
+            'error'        => $res['error'],
+        ];
+    }
+
+    /**
+     * Time-sliced synchronization of extracted staging files to the live destination.
+     *
+     * @param string      $jobId
+     * @param array       $extractedList
+     * @param array       $cursor
+     * @param string|null $destinationRoot
+     * @param float       $budgetSeconds 0 or negative for unbounded execution.
+     * @return array ['success' => bool, 'done' => bool, 'synced_count' => int, 'error' => string|null, 'cursor' => array]
+     */
+    public static function syncStagedFilesSlice($jobId, array $extractedList, array &$cursor = [], $destinationRoot = null, $budgetSeconds = 15.0)
+    {
         if (empty($destinationRoot)) {
             $destinationRoot = ABSPATH;
         }
         $destinationRoot = wp_normalize_path(rtrim($destinationRoot, '/\\'));
         $stagingDir = self::getStagingDirectory($jobId);
 
-        $syncedCount = 0;
-        $errors = [];
+        $total = count($extractedList);
+        $index = isset($cursor['index']) ? (int) $cursor['index'] : 0;
+        $syncedCount = isset($cursor['synced_count']) ? (int) $cursor['synced_count'] : 0;
+        $errors = isset($cursor['errors']) && is_array($cursor['errors']) ? $cursor['errors'] : [];
 
         // Protection patterns: paths that should NEVER be overwritten by restore
         $protectedPatterns = [
@@ -280,7 +320,32 @@ class FileRestorer
             'wp-content/plugins/wp-backup-migrator',
         ];
 
-        foreach ($extractedList as $relPath) {
+        $startTime = microtime(true);
+        $hasBudget = ($budgetSeconds > 0.0);
+        $processedInSlice = 0;
+
+        while ($index < $total) {
+            if ($hasBudget && ($processedInSlice % 50 === 0) && (microtime(true) - $startTime) >= $budgetSeconds) {
+                $cursor = [
+                    'index'        => $index,
+                    'total'        => $total,
+                    'synced_count' => $syncedCount,
+                    'errors'       => array_slice($errors, 0, 10),
+                    'progress_pct' => $total > 0 ? round(($index / $total) * 100, 1) : 100.0,
+                ];
+                return [
+                    'success'      => true,
+                    'done'         => false,
+                    'synced_count' => $syncedCount,
+                    'error'        => null,
+                    'cursor'       => $cursor,
+                ];
+            }
+
+            $relPath = $extractedList[$index];
+            $index++;
+            $processedInSlice++;
+
             $cleanRel = ltrim(str_replace('\\', '/', $relPath), '/');
 
             // Skip protected plugin internal paths
@@ -339,24 +404,38 @@ class FileRestorer
             }
 
             if (!@copy($sourcePath, $targetPath)) {
-                $errors[] = "Failed to copy file to `{$cleanRel}`";
+                if (count($errors) < 10) {
+                    $errors[] = "Failed to copy file to `{$cleanRel}`";
+                }
             } else {
                 $syncedCount++;
             }
         }
 
+        $cursor = [
+            'index'        => $total,
+            'total'        => $total,
+            'synced_count' => $syncedCount,
+            'errors'       => array_slice($errors, 0, 10),
+            'progress_pct' => 100.0,
+        ];
+
         if (!empty($errors) && $syncedCount === 0) {
             return [
                 'success'      => false,
+                'done'         => true,
                 'synced_count' => 0,
                 'error'        => implode('; ', array_slice($errors, 0, 3)),
+                'cursor'       => $cursor,
             ];
         }
 
         return [
             'success'      => true,
+            'done'         => true,
             'synced_count' => $syncedCount,
             'error'        => null,
+            'cursor'       => $cursor,
         ];
     }
 
@@ -380,6 +459,72 @@ class FileRestorer
         }
 
         return self::deleteDirectoryRecursive($stagingDir);
+    }
+
+    /**
+     * Time-sliced cleanup of the temporary staging directory for a job.
+     *
+     * @param string $jobId
+     * @param float  $budgetSeconds
+     * @return array ['done' => bool, 'deleted_count' => int]
+     */
+    public static function cleanupStagingSlice($jobId, $budgetSeconds = 15.0)
+    {
+        $baseDir = Schema::ensureStorageDirectory();
+        $cleanJobId = preg_replace('/[^a-f0-9]/i', '', $jobId);
+        if (empty($cleanJobId)) {
+            return ['done' => true, 'deleted_count' => 0];
+        }
+
+        $stagingDir = wp_normalize_path($baseDir . '/temp/restore_' . $cleanJobId);
+        if (!file_exists($stagingDir) || !is_dir($stagingDir)) {
+            return ['done' => true, 'deleted_count' => 0];
+        }
+
+        $startTime = microtime(true);
+        $deletedCount = 0;
+        $timedOut = false;
+
+        $deleteSlice = function ($dir) use (&$deleteSlice, &$deletedCount, &$timedOut, $startTime, $budgetSeconds) {
+            if ($timedOut) {
+                return false;
+            }
+            $items = @scandir($dir);
+            if ($items === false) {
+                return false;
+            }
+            foreach ($items as $item) {
+                if ($item === '.' || $item === '..') {
+                    continue;
+                }
+                if (($deletedCount % 100 === 0) && (microtime(true) - $startTime) >= $budgetSeconds) {
+                    $timedOut = true;
+                    return false;
+                }
+                $path = $dir . '/' . $item;
+                if (is_dir($path) && !is_link($path)) {
+                    $deleteSlice($path);
+                    if ($timedOut) {
+                        return false;
+                    }
+                } else {
+                    @unlink($path);
+                    $deletedCount++;
+                }
+            }
+            if (!$timedOut) {
+                @rmdir($dir);
+                $deletedCount++;
+            }
+            return !$timedOut;
+        };
+
+        $deleteSlice($stagingDir);
+
+        return [
+            'done'          => !$timedOut && !file_exists($stagingDir),
+            'deleted_count' => $deletedCount,
+        ];
     }
 
     /**

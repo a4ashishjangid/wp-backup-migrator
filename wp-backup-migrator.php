@@ -3,7 +3,7 @@
  * Plugin Name:       WP Backup & Migrator
  * Plugin URI:        https://github.com/a4ashishjangid/wp-backup-migrator/
  * Description:       An independent, reliable WordPress backup, restore, and migration plugin.
- * Version:           0.0.1
+ * Version:           0.0.2
  * Requires at least: 5.9
  * Requires PHP:      7.4
  * Author:            Aashish Kumar Jangid
@@ -17,7 +17,7 @@
 defined('ABSPATH') || exit;
 
 // Version and path constants.
-define('WBM_VERSION', '0.0.1');
+define('WBM_VERSION', '0.0.2');
 define('WBM_PLUGIN_FILE', __FILE__);
 define('WBM_PLUGIN_DIR', plugin_dir_path(__FILE__));
 define('WBM_PLUGIN_URL', plugin_dir_url(__FILE__));

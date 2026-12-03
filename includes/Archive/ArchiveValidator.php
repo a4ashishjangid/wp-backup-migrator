@@ -16,7 +16,45 @@ defined('ABSPATH') || exit;
 class ArchiveValidator
 {
     /**
-     * Validate integrity of a generated backup ZIP archive.
+     * Time-sliced integrity validation supporting both .wbma and .zip archives.
+     *
+     * @param string $archivePath
+     * @param array  $cursor
+     * @param array  $state
+     * @param float  $budgetSeconds
+     * @return array{valid: bool, done: bool, errors: string[], manifest: array|null, stats: array, cursor: array}
+     */
+    public static function validateSlice($archivePath, array &$cursor = [], array $state = [], $budgetSeconds = 15.0)
+    {
+        if (WbmArchiveReader::isWbmaFile($archivePath)) {
+            $res = WbmArchiveReader::validateSlice($archivePath, $cursor, $budgetSeconds);
+            if ($res['done'] && $res['valid']) {
+                $manifest = $res['manifest'];
+                $hasDb = !empty($manifest['package']['has_database']) || (!empty($state) && !empty($state['include_database']));
+                if ($hasDb) {
+                    $inspect = WbmArchiveReader::inspectEntries($archivePath);
+                    if (empty($inspect['has_database'])) {
+                        $res['valid'] = false;
+                        $res['errors'][] = 'Required database stream is missing from .wbma archive despite database selection.';
+                    }
+                }
+            }
+            return $res;
+        }
+
+        $legacy = self::validate($archivePath, $state);
+        return [
+            'valid'    => $legacy['valid'],
+            'done'     => true,
+            'errors'   => $legacy['errors'],
+            'manifest' => $legacy['manifest'],
+            'stats'    => $legacy['stats'],
+            'cursor'   => $cursor,
+        ];
+    }
+
+    /**
+     * Validate integrity of a generated backup ZIP or WBMA archive.
      *
      * @param string $zipPath Absolute path to ZIP archive.
      * @param array  $state   Optional archive state for cross-checking requirements.
@@ -24,6 +62,19 @@ class ArchiveValidator
      */
     public static function validate($zipPath, array $state = [])
     {
+        if (WbmArchiveReader::isWbmaFile($zipPath)) {
+            $cursor = [];
+            do {
+                $res = self::validateSlice($zipPath, $cursor, $state, 15.0);
+            } while (empty($res['done']));
+            return [
+                'valid'    => $res['valid'],
+                'errors'   => $res['errors'],
+                'manifest' => $res['manifest'],
+                'stats'    => $res['stats'],
+            ];
+        }
+
         $errors = [];
 
         if (!file_exists($zipPath) || !is_readable($zipPath)) {

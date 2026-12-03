@@ -276,11 +276,11 @@ export default function ArchiveView() {
                                         <span className="wbm-metric-label">{__('Elapsed Execution Time:', 'wp-backup-migrator')}</span>
                                         <span className="wbm-metric-value">{buildResult.elapsed_seconds}s</span>
                                     </div>
-                                    {buildResult.package_hash && (
+                                    {(buildResult.package_fingerprint || buildResult.package_hash) && (
                                         <div className="wbm-metric-row">
-                                            <span className="wbm-metric-label">{__('SHA-256 Checksum:', 'wp-backup-migrator')}</span>
+                                            <span className="wbm-metric-label">{__('Package Fingerprint:', 'wp-backup-migrator')}</span>
                                             <span className="wbm-metric-value" style={{ fontFamily: 'monospace', fontSize: '11px', wordBreak: 'break-all' }}>
-                                                {buildResult.package_hash}
+                                                {buildResult.package_fingerprint || buildResult.package_hash}
                                             </span>
                                         </div>
                                     )}

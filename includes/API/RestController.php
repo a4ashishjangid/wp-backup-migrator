@@ -837,6 +837,26 @@ class RestController
             ]
         );
 
+        register_rest_route(
+            $this->namespace,
+            '/system/orphans',
+            [
+                'methods'             => WP_REST_Server::READABLE,
+                'callback'            => [$this, 'getOrphanFiles'],
+                'permission_callback' => [$this, 'checkPermissions'],
+            ]
+        );
+
+        register_rest_route(
+            $this->namespace,
+            '/system/orphans/cleanup',
+            [
+                'methods'             => WP_REST_Server::CREATABLE,
+                'callback'            => [$this, 'cleanupOrphanFiles'],
+                'permission_callback' => [$this, 'checkPermissions'],
+            ]
+        );
+
         // Batch 11: Export Diagnostic JSON Report
         register_rest_route(
             $this->namespace,
@@ -1720,16 +1740,19 @@ class RestController
         }
 
         $siteName = sanitize_file_name(get_bloginfo('name') ?: 'site');
-        $downloadFilename = 'wbm_backup_' . $siteName . '_' . gmdate('Y-m-d_His') . '.zip';
+        $ext = preg_match('/\.wbma$/i', $realFile) ? 'wbma' : 'zip';
+        $downloadFilename = 'wbm_backup_' . $siteName . '_' . gmdate('Y-m-d_His') . '.' . $ext;
+        $contentType = ($ext === 'wbma') ? 'application/octet-stream' : 'application/zip';
         $fileSize = (int) filesize($realFile);
 
         // In test mode or when headers have already been sent, return REST response
         if ((defined('WBM_TESTING') && WBM_TESTING) || headers_sent()) {
             return rest_ensure_response([
-                'success'      => true,
-                'file_size'    => $fileSize,
-                'filename'     => $downloadFilename,
-                'package_hash' => isset($state['package_hash']) ? $state['package_hash'] : '',
+                'success'             => true,
+                'file_size'           => $fileSize,
+                'filename'            => $downloadFilename,
+                'package_fingerprint' => isset($state['package_fingerprint']) ? $state['package_fingerprint'] : '',
+                'package_hash'        => isset($state['package_hash']) ? $state['package_hash'] : '',
             ]);
         }
 
@@ -1738,7 +1761,7 @@ class RestController
         }
 
         header('Content-Description: File Transfer');
-        header('Content-Type: application/zip');
+        header('Content-Type: ' . $contentType);
         header('Content-Disposition: attachment; filename="' . $downloadFilename . '"');
         header('Content-Transfer-Encoding: binary');
         header('Expires: 0');
@@ -1772,7 +1795,8 @@ class RestController
             'processed_files'   => (int) $state['processed_files'],
             'processed_bytes'   => (float) $state['processed_bytes'],
             'skipped_count'     => (int) $state['skipped_count'],
-            'package_hash'      => $state['package_hash'],
+            'package_fingerprint'=> $state['package_fingerprint'] ?? null,
+            'package_hash'       => $state['package_hash'],
             'package_size'      => (int) $state['package_size'],
             'manifest'          => $state['manifest'],
             'validation_result' => $state['validation_result'],
@@ -2117,14 +2141,15 @@ class RestController
         }
 
         $downloadFilename = sanitize_file_name($package['file_name']);
+        $contentType = preg_match('/\.wbma$/i', $downloadFilename) ? 'application/octet-stream' : 'application/zip';
         $fileSize = (int) filesize($realFile);
 
         if ((defined('WBM_TESTING') && WBM_TESTING) || headers_sent()) {
             return rest_ensure_response([
-                'success'      => true,
-                'file_size'    => $fileSize,
-                'filename'     => $downloadFilename,
-                'package_hash' => $package['checksum'],
+                'success'             => true,
+                'file_size'           => $fileSize,
+                'filename'            => $downloadFilename,
+                'package_fingerprint' => $package['checksum'],
             ]);
         }
 
@@ -2133,7 +2158,7 @@ class RestController
         }
 
         header('Content-Description: File Transfer');
-        header('Content-Type: application/zip');
+        header('Content-Type: ' . $contentType);
         header('Content-Disposition: attachment; filename="' . $downloadFilename . '"');
         header('Content-Transfer-Encoding: binary');
         header('Expires: 0');
@@ -2654,12 +2679,13 @@ class RestController
             }
         }
 
-        // Run preflight validation
-        $preflight = \WBM\Restore\RestorePreflight::validatePackage($packageId, $mode);
-        if (!$preflight['valid']) {
+        // Lightweight existence check so POST /restore/start returns immediately;
+        // full integrity preflight runs in RestoreEngine's background preflight stage.
+        $rawPackage = \WBM\Storage\PackageManager::getRawPackage($packageId);
+        if (!$rawPackage || empty($rawPackage['file_path']) || !file_exists($rawPackage['file_path'])) {
             return new \WP_REST_Response([
                 'success' => false,
-                'errors'  => $preflight['errors'],
+                'errors'  => [__('Backup package archive file not found on disk.', 'wp-backup-migrator')],
             ], 400);
         }
 
@@ -2677,6 +2703,46 @@ class RestController
 
         $job = \WBM\Jobs\JobManager::getJob($jobId);
         return new \WP_REST_Response($job, 201);
+    }
+
+    /**
+     * Handle GET /system/orphans endpoint.
+     *
+     * @param \WP_REST_Request $request
+     * @return \WP_REST_Response
+     */
+    public function getOrphanFiles($request)
+    {
+        if (!class_exists('WBM\\Admin\\AdminMenu')) {
+            return new \WP_REST_Response(['items' => [], 'count' => 0, 'total_bytes' => 0], 200);
+        }
+        return new \WP_REST_Response(\WBM\Admin\AdminMenu::detectOrphanMigrationFiles(), 200);
+    }
+
+    /**
+     * Handle POST /system/orphans/cleanup endpoint.
+     *
+     * @param \WP_REST_Request $request
+     * @return \WP_REST_Response
+     */
+    public function cleanupOrphanFiles($request)
+    {
+        if (!class_exists('WBM\\Admin\\AdminMenu')) {
+            return new \WP_REST_Response(['success' => false, 'error' => 'Cleanup handler unavailable.'], 500);
+        }
+        $keys = $request->get_param('keys');
+        $keys = is_array($keys) ? array_map('sanitize_text_field', $keys) : [];
+        $result = \WBM\Admin\AdminMenu::cleanupOrphanMigrationFiles($keys);
+
+        if (class_exists('WBM\\Core\\Logger')) {
+            \WBM\Core\Logger::info(
+                sprintf('Orphan/migration file cleanup removed %d item(s) (%s freed).', count($result['deleted']), size_format((int) $result['freed_bytes'])),
+                null,
+                'cleanup'
+            );
+        }
+
+        return new \WP_REST_Response(array_merge(['success' => true], $result), 200);
     }
 
     // =========================================================================

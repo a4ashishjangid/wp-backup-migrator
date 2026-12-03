@@ -361,69 +361,85 @@ class Batch12TestSuite
 
         wp_set_current_user(1);
 
-        // Ensure no active jobs exist initially
-        $activeInitially = JobManager::getActiveJobs();
-        foreach ($activeInitially as $aj) {
-            JobManager::updateStatus($aj['job_id'], 'cancelled');
+        // Stub wp-cron.php HTTP loopback during synchronous conflict assertions so BackgroundRunner::dispatch()
+        // does not complete job1 asynchronously before duplicate-conflict checks execute.
+        $stubCronLoopback = function ($preempt, $args, $url) {
+            if (is_string($url) && strpos($url, 'wp-cron.php') !== false) {
+                return ['response' => ['code' => 200, 'message' => 'OK'], 'body' => ''];
+            }
+            return $preempt;
+        };
+        add_filter('pre_http_request', $stubCronLoopback, 999, 3);
+
+        try {
+            // Ensure no active jobs exist initially
+            $activeInitially = JobManager::getActiveJobs();
+            foreach ($activeInitially as $aj) {
+                JobManager::updateStatus($aj['job_id'], 'cancelled');
+            }
+
+            // 1. Create first backup job via REST API
+            $req1 = new WP_REST_Request('POST', '/wp-backup-migrator/v1/jobs/create');
+            $req1->set_header('content-type', 'application/json');
+            $req1->set_body(json_encode([
+                'name' => 'Release Blocker Test Backup 1',
+                'type' => 'database',
+            ]));
+            $res1 = rest_do_request($req1);
+
+            $this->assert('Initial POST /jobs/create succeeds with HTTP 200', $res1->get_status() === 200);
+            $job1Data = $res1->get_data();
+            $job1Id = $job1Data['job_id'] ?? '';
+            $this->assert('Created job has valid job_id and active status', !empty($job1Id) && in_array($job1Data['status'], ['queued', 'in_progress'], true));
+
+            // Verify active jobs list
+            $activeJobsAfter1 = JobManager::getActiveJobs();
+            $this->assert('Job is registered in getActiveJobs()', count($activeJobsAfter1) === 1 && $activeJobsAfter1[0]['job_id'] === $job1Id);
+
+            // 2. Attempt duplicate creation while job 1 is active
+            $req2 = new WP_REST_Request('POST', '/wp-backup-migrator/v1/jobs/create');
+            $req2->set_header('content-type', 'application/json');
+            $req2->set_body(json_encode([
+                'name' => 'Duplicate Attempt Backup 2',
+                'type' => 'database',
+            ]));
+            $res2 = rest_do_request($req2);
+
+            $this->assert('Duplicate POST /jobs/create returns HTTP 409 Conflict', $res2->get_status() === 409);
+            $err2 = $res2->as_error();
+            $this->assert('Error code is active_job_conflict', $err2 && $err2->get_error_code() === 'active_job_conflict');
+            $errData = $err2 ? $err2->get_error_data() : [];
+            $this->assert('Conflict error payload contains active_job_id', isset($errData['active_job_id']) && $errData['active_job_id'] === $job1Id);
+
+            // Verify that database job count did NOT increment
+            $activeJobsAfter2 = JobManager::getActiveJobs();
+            $this->assert('Duplicate job was rejected without creating new DB record', count($activeJobsAfter2) === 1);
+
+            // 3. Mark job 1 as completed (terminal status)
+            JobManager::updateStatus($job1Id, 'completed');
+            $this->assert('Completed job is not active', empty(JobManager::getActiveJobs()));
+
+            // 4. Create new job after previous job reached terminal status
+            $req3 = new WP_REST_Request('POST', '/wp-backup-migrator/v1/jobs/create');
+            $req3->set_header('content-type', 'application/json');
+            $req3->set_body(json_encode([
+                'name' => 'Post-Terminal Allowed Backup 3',
+                'type' => 'database',
+            ]));
+            $res3 = rest_do_request($req3);
+
+            $this->assert('Terminal status job does not block new backup (returns HTTP 200)', $res3->get_status() === 200);
+            $job3Data = $res3->get_data();
+            $job3Id = $job3Data['job_id'] ?? '';
+            $this->assert('New backup job created successfully with distinct job_id', !empty($job3Id) && $job3Id !== $job1Id);
+
+            // Clean up job 3
+            if (!empty($job3Id)) {
+                JobManager::updateStatus($job3Id, 'cancelled');
+            }
+        } finally {
+            remove_filter('pre_http_request', $stubCronLoopback, 999);
         }
-
-        // 1. Create first backup job via REST API
-        $req1 = new WP_REST_Request('POST', '/wp-backup-migrator/v1/jobs/create');
-        $req1->set_header('content-type', 'application/json');
-        $req1->set_body(json_encode([
-            'name' => 'Release Blocker Test Backup 1',
-            'type' => 'database',
-        ]));
-        $res1 = rest_do_request($req1);
-
-        $this->assert('Initial POST /jobs/create succeeds with HTTP 200', $res1->get_status() === 200);
-        $job1Data = $res1->get_data();
-        $job1Id = $job1Data['job_id'] ?? '';
-        $this->assert('Created job has valid job_id and active status', !empty($job1Id) && in_array($job1Data['status'], ['queued', 'in_progress'], true));
-
-        // Verify active jobs list
-        $activeJobsAfter1 = JobManager::getActiveJobs();
-        $this->assert('Job is registered in getActiveJobs()', count($activeJobsAfter1) === 1 && $activeJobsAfter1[0]['job_id'] === $job1Id);
-
-        // 2. Attempt duplicate creation while job 1 is active
-        $req2 = new WP_REST_Request('POST', '/wp-backup-migrator/v1/jobs/create');
-        $req2->set_header('content-type', 'application/json');
-        $req2->set_body(json_encode([
-            'name' => 'Duplicate Attempt Backup 2',
-            'type' => 'database',
-        ]));
-        $res2 = rest_do_request($req2);
-
-        $this->assert('Duplicate POST /jobs/create returns HTTP 409 Conflict', $res2->get_status() === 409);
-        $err2 = $res2->as_error();
-        $this->assert('Error code is active_job_conflict', $err2 && $err2->get_error_code() === 'active_job_conflict');
-        $errData = $err2 ? $err2->get_error_data() : [];
-        $this->assert('Conflict error payload contains active_job_id', isset($errData['active_job_id']) && $errData['active_job_id'] === $job1Id);
-
-        // Verify that database job count did NOT increment
-        $activeJobsAfter2 = JobManager::getActiveJobs();
-        $this->assert('Duplicate job was rejected without creating new DB record', count($activeJobsAfter2) === 1);
-
-        // 3. Mark job 1 as completed (terminal status)
-        JobManager::updateStatus($job1Id, 'completed');
-        $this->assert('Completed job is not active', empty(JobManager::getActiveJobs()));
-
-        // 4. Create new job after previous job reached terminal status
-        $req3 = new WP_REST_Request('POST', '/wp-backup-migrator/v1/jobs/create');
-        $req3->set_header('content-type', 'application/json');
-        $req3->set_body(json_encode([
-            'name' => 'Post-Terminal Allowed Backup 3',
-            'type' => 'database',
-        ]));
-        $res3 = rest_do_request($req3);
-
-        $this->assert('Terminal status job does not block new backup (returns HTTP 200)', $res3->get_status() === 200);
-        $job3Data = $res3->get_data();
-        $job3Id = $job3Data['job_id'] ?? '';
-        $this->assert('New backup job created successfully with distinct job_id', !empty($job3Id) && $job3Id !== $job1Id);
-
-        // Clean up job 3
-        JobManager::updateStatus($job3Id, 'cancelled');
     }
 
     // ========================================================================

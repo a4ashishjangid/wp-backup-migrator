@@ -1,6 +1,6 @@
 import { useState, useEffect } from '@wordpress/element';
-import { Notice } from '@wordpress/components';
-import { __ } from '@wordpress/i18n';
+import { Notice, Button } from '@wordpress/components';
+import { __, sprintf } from '@wordpress/i18n';
 import Header from './components/Header';
 import Navigation from './components/Navigation';
 import ErrorBoundary from './components/ErrorBoundary';
@@ -30,14 +30,47 @@ function getInitialTheme() {
     return 'light';
 }
 
+function getInitialTab() {
+    try {
+        const view = new URLSearchParams(window.location.search).get('view');
+        const allowed = ['dashboard', 'create-backup', 'backups', 'scheduling', 'migration', 'settings', 'instructions', 'logs', 'system-status', 'diagnostics', 'scanner', 'database', 'archive'];
+        if (view && allowed.includes(view)) {
+            return view;
+        }
+    } catch (e) {
+        // Ignore URL parsing errors
+    }
+    return 'dashboard';
+}
+
 export default function App() {
-    const [activeTab, setActiveTab] = useState('dashboard');
+    const [activeTab, setActiveTab] = useState(getInitialTab);
     const [theme, setTheme] = useState(getInitialTheme);
     const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
     const [mobileNavOpen, setMobileNavOpen] = useState(false);
     const [activeJob, setActiveJob] = useState(null);
+    const [orphanSummary, setOrphanSummary] = useState(null);
     const appData = window.wbmData || {};
     const [cleanupNotice, setCleanupNotice] = useState(appData.cleanupNotice || null);
+
+    useEffect(() => {
+        const restUrl = appData.restUrl || '/wp-json/wp-backup-migrator/v1/';
+        const nonce = appData.nonce || '';
+        const fetchOrphans = async () => {
+            try {
+                const res = await fetch(`${restUrl}system/orphans`, {
+                    headers: { 'X-WP-Nonce': nonce },
+                });
+                if (res.ok) {
+                    const data = await res.json();
+                    setOrphanSummary(data);
+                }
+            } catch (e) {
+                // Ignore transient errors
+            }
+        };
+        fetchOrphans();
+    }, [activeTab]);
 
     useEffect(() => {
         const restUrl = appData.restUrl || '/wp-json/wp-backup-migrator/v1/';
@@ -97,6 +130,23 @@ export default function App() {
                     />
 
                     <main className="wbm-main-content">
+                        {orphanSummary && orphanSummary.count > 0 && activeTab !== 'backups' && (
+                            <div style={{ marginBottom: '16px' }}>
+                                <Notice status="warning" isDismissible={false}>
+                                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
+                                        <span>
+                                            {sprintf(
+                                                __('Leftover backup, installer, or orphan files (%d item(s)) were detected on the server and are occupying disk space.', 'wp-backup-migrator'),
+                                                orphanSummary.count
+                                            )}
+                                        </span>
+                                        <Button isSecondary isSmall onClick={() => setActiveTab('backups')}>
+                                            {__('Review & Delete Files →', 'wp-backup-migrator')}
+                                        </Button>
+                                    </div>
+                                </Notice>
+                            </div>
+                        )}
                         {cleanupNotice && (
                             <div style={{ marginBottom: '16px' }}>
                                 <Notice status="success" isDismissible={true} onRemove={() => setCleanupNotice(null)}>

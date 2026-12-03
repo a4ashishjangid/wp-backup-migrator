@@ -409,13 +409,24 @@ class Batch9TestSuite
         ]);
         $this->createdScheduleIds[] = $sched['id'];
 
-        // 5a. Normal execution triggers job creation
-        $jobId = ScheduleManager::handleScheduledBackup($sched['id']);
-        $this->assert('handleScheduledBackup creates and dispatches backup job', !empty($jobId));
-        $this->createdJobIds[] = $jobId;
+        // 5a. Normal execution triggers job creation (stub wp-cron.php loopback so job stays queued for deterministic check)
+        $stubCronLoopback = function ($preempt, $args, $url) {
+            if (is_string($url) && strpos($url, 'wp-cron.php') !== false) {
+                return ['response' => ['code' => 200, 'message' => 'OK'], 'body' => ''];
+            }
+            return $preempt;
+        };
+        add_filter('pre_http_request', $stubCronLoopback, 999, 3);
+        try {
+            $jobId = ScheduleManager::handleScheduledBackup($sched['id']);
+            $this->assert('handleScheduledBackup creates and dispatches backup job', !empty($jobId));
+            $this->createdJobIds[] = $jobId;
 
-        $createdJob = JobManager::getRawJob($jobId);
-        $this->assert('Created backup job exists in database with status=queued or in_progress', $createdJob && in_array($createdJob['status'], ['queued', 'in_progress'], true));
+            $createdJob = JobManager::getRawJob($jobId);
+            $this->assert('Created backup job exists in database with status=queued or in_progress', $createdJob && in_array($createdJob['status'], ['queued', 'in_progress'], true));
+        } finally {
+            remove_filter('pre_http_request', $stubCronLoopback, 999);
+        }
 
         $jobOpts = json_decode($createdJob['options'], true);
         $this->assert('Job options contain schedule_id reference', isset($jobOpts['schedule_id']) && $jobOpts['schedule_id'] === $sched['id']);

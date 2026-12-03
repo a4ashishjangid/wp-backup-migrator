@@ -43,6 +43,8 @@ export default function BackupsView({ onNavigate }) {
     const [bulkDeleting, setBulkDeleting] = useState(false);
     const [currentPage, setCurrentPage] = useState(1);
     const perPage = 10;
+    const [orphanData, setOrphanData] = useState({ items: [], count: 0, total_bytes: 0 });
+    const [cleaningOrphans, setCleaningOrphans] = useState(false);
     const jobPollRef = useRef(null);
 
     const paginatedPackages = packages.slice((currentPage - 1) * perPage, currentPage * perPage);
@@ -111,14 +113,49 @@ export default function BackupsView({ onNavigate }) {
         }
     };
 
+    const handleCleanupOrphans = async (keys = []) => {
+        setCleaningOrphans(true);
+        try {
+            const res = await fetch(`${restUrl}system/orphans/cleanup`, {
+                method: 'POST',
+                headers: { 'X-WP-Nonce': nonce, 'Content-Type': 'application/json' },
+                body: JSON.stringify({ keys }),
+            });
+            const data = await res.json();
+            if (!res.ok) {
+                throw new Error(data.error || data.message || `HTTP ${res.status}`);
+            }
+            if (data.remaining) {
+                setOrphanData(data.remaining);
+            }
+            setJobNotice({
+                status: (data.failed && data.failed.length > 0) ? 'warning' : 'success',
+                message: sprintf(
+                    __('Deleted %d orphan/migration item(s) (%s freed).', 'wp-backup-migrator'),
+                    (data.deleted || []).length,
+                    formatBytes(data.freed_bytes || 0)
+                ),
+            });
+        } catch (err) {
+            setJobNotice({ status: 'error', message: err.message });
+        } finally {
+            setCleaningOrphans(false);
+        }
+    };
+
     const fetchPackages = async () => {
         setLoading(true);
         setError(null);
         try {
-            const [pkgRes, jobsRes] = await Promise.all([
+            const [pkgRes, jobsRes, orphanRes] = await Promise.all([
                 fetch(`${restUrl}packages`, { headers: { 'X-WP-Nonce': nonce } }),
                 fetch(`${restUrl}jobs?limit=15`, { headers: { 'X-WP-Nonce': nonce } }),
+                fetch(`${restUrl}system/orphans`, { headers: { 'X-WP-Nonce': nonce } }).catch(() => null),
             ]);
+            if (orphanRes && orphanRes.ok) {
+                const oData = await orphanRes.json();
+                setOrphanData(oData || { items: [], count: 0, total_bytes: 0 });
+            }
 
             if (!pkgRes.ok) {
                 throw new Error(`HTTP ${pkgRes.status}: ${pkgRes.statusText}`);
@@ -410,10 +447,69 @@ export default function BackupsView({ onNavigate }) {
 
             {jobNotice && (
                 <div style={{ marginBottom: '16px' }}>
-                    <Notice status={jobNotice.status} onRemove={() => setJobNotice(null)}>
+                    <Notice status={jobNotice.status || jobNotice.type || 'info'} onRemove={() => setJobNotice(null)}>
                         <p>{jobNotice.message}</p>
                     </Notice>
                 </div>
+            )}
+
+            {/* Leftover / Orphan Migration Files Cleanup Card */}
+            {orphanData && orphanData.count > 0 && (
+                <Card id="wbm-orphan-cleanup" className="wbm-card" style={{ marginBottom: '16px', borderLeft: '3px solid var(--wbm-warning, #dba617)' }}>
+                    <CardHeader style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+                        <div>
+                            <strong>{__('Leftover Backup & Orphan Files Detected', 'wp-backup-migrator')}</strong>
+                            <span style={{ marginLeft: '10px', fontSize: '12px', color: 'var(--wbm-text-muted)' }}>
+                                {sprintf(__('%d item(s) occupying %s', 'wp-backup-migrator'), orphanData.count, formatBytes(orphanData.total_bytes || 0))}
+                            </span>
+                        </div>
+                        <Button
+                            isDestructive
+                            isSmall
+                            disabled={cleaningOrphans}
+                            isBusy={cleaningOrphans}
+                            onClick={() => handleCleanupOrphans([])}
+                        >
+                            {cleaningOrphans
+                                ? __('Deleting...', 'wp-backup-migrator')
+                                : __('Delete All Orphan Files', 'wp-backup-migrator')}
+                        </Button>
+                    </CardHeader>
+                    <CardBody>
+                        <p style={{ marginTop: 0, fontSize: '13px', color: 'var(--wbm-text-muted)' }}>
+                            {__('These installer, backup archive, or temporary staging files were left on the server (for example, if post-restore cleanup was skipped) and are occupying disk space.', 'wp-backup-migrator')}
+                        </p>
+                        <table className="wbm-table" style={{ width: '100%' }}>
+                            <thead>
+                                <tr>
+                                    <th>{__('File / Directory', 'wp-backup-migrator')}</th>
+                                    <th>{__('Location', 'wp-backup-migrator')}</th>
+                                    <th>{__('Size', 'wp-backup-migrator')}</th>
+                                    <th style={{ textAlign: 'right' }}>{__('Action', 'wp-backup-migrator')}</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {(orphanData.items || []).map((item) => (
+                                    <tr key={item.rel_key}>
+                                        <td style={{ fontFamily: 'monospace', fontSize: '12px' }}>{item.name}</td>
+                                        <td>{item.location}</td>
+                                        <td>{formatBytes(item.size || 0)}</td>
+                                        <td style={{ textAlign: 'right' }}>
+                                            <Button
+                                                isLink
+                                                isDestructive
+                                                disabled={cleaningOrphans}
+                                                onClick={() => handleCleanupOrphans([item.rel_key])}
+                                            >
+                                                {__('Delete', 'wp-backup-migrator')}
+                                            </Button>
+                                        </td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    </CardBody>
+                </Card>
             )}
 
             {/* Active Background Backup Job Card */}
@@ -785,7 +881,19 @@ export default function BackupsView({ onNavigate }) {
                                     </Button>
                                 ) : (
                                     <span style={{ fontSize: '12px', color: 'var(--wbm-text-muted)', alignSelf: 'center' }}>
-                                        <Spinner /> {__('Restoring site in progress...', 'wp-backup-migrator')}
+                                        <Spinner /> {
+                                            activeRestoreJob.stage === 'queued' || activeRestoreJob.stage === 'preflight'
+                                                ? __('Validating package & preparing restore...', 'wp-backup-migrator')
+                                                : activeRestoreJob.stage === 'database_import'
+                                                ? __('Importing database...', 'wp-backup-migrator')
+                                                : activeRestoreJob.stage === 'file_extraction'
+                                                ? __('Extracting files to staging...', 'wp-backup-migrator')
+                                                : activeRestoreJob.stage === 'file_sync'
+                                                ? __('Synchronizing files to destination...', 'wp-backup-migrator')
+                                                : activeRestoreJob.stage === 'post_checks'
+                                                ? __('Cleaning up temporary staging files...', 'wp-backup-migrator')
+                                                : __('Restoring site in progress...', 'wp-backup-migrator')
+                                        }
                                     </span>
                                 )}
                             </div>
@@ -915,7 +1023,9 @@ export default function BackupsView({ onNavigate }) {
                                     disabled={!restoreConfirmed || isStartingRestore}
                                     isBusy={isStartingRestore}
                                 >
-                                    {__('Start Restore Now', 'wp-backup-migrator')}
+                                    {isStartingRestore
+                                        ? __('Starting Restore...', 'wp-backup-migrator')
+                                        : __('Start Restore Now', 'wp-backup-migrator')}
                                 </Button>
                             </div>
                         </div>

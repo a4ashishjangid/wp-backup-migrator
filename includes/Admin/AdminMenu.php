@@ -283,7 +283,7 @@ class AdminMenu
 
                 $isMigrationArtifact = (
                     preg_match('/^wbm_installer_.*\.php$/', $entry) ||
-                    preg_match('/^wbm_backup_.*\.zip$/', $entry) ||
+                    preg_match('/^wbm_backup_.*\.(?:zip|wbma)(?:\.part)?$/', $entry) ||
                     in_array($entry, ['.wbm_installer_done.lock', '.wbm_installer.lock', '.wbm_cleanup_pending'], true)
                 );
                 $isMigrationDir = in_array($entry, ['.wbm_installer_staging', '.wbm_installer_logs'], true);
@@ -325,6 +325,303 @@ class AdminMenu
             'failed'    => $failed,
             'timestamp' => gmdate('c'),
         ];
+    }
+
+    /**
+     * Detect leftover migration, installer, or orphan temporary files on the server.
+     *
+     * @param string|null $rootDir Optional root directory override (defaults to ABSPATH).
+     * @return array ['items' => array, 'count' => int, 'total_bytes' => int]
+     */
+    public static function detectOrphanMigrationFiles($rootDir = null)
+    {
+        $root = $rootDir ? rtrim((string) $rootDir, '/\\') : rtrim(ABSPATH, '/\\');
+        $realRoot = realpath($root);
+        $items = [];
+        $totalBytes = 0;
+
+        $activeIds = [];
+        if (class_exists('WBM\\Jobs\\JobManager')) {
+            foreach (\WBM\Jobs\JobManager::getActiveJobs() as $aj) {
+                if (!empty($aj['job_id'])) {
+                    $activeIds[$aj['job_id']] = true;
+                }
+            }
+        }
+
+        if ($realRoot !== false && !is_link($realRoot) && is_dir($realRoot)) {
+            $entries = @scandir($realRoot);
+            if (is_array($entries)) {
+                foreach ($entries as $entry) {
+                    if ($entry === '.' || $entry === '..') {
+                        continue;
+                    }
+                    $isArtifact = (
+                        preg_match('/^wbm_installer_.*\.php$/', $entry) ||
+                        preg_match('/^wbm_backup_.*\.(?:zip|wbma)(?:\.part)?$/', $entry) ||
+                        in_array($entry, ['.wbm_installer_done.lock', '.wbm_installer.lock', '.wbm_cleanup_pending'], true)
+                    );
+                    $isDir = in_array($entry, ['.wbm_installer_staging', '.wbm_installer_logs'], true);
+                    if (!$isArtifact && !$isDir) {
+                        continue;
+                    }
+
+                    $fullPath = $realRoot . DIRECTORY_SEPARATOR . $entry;
+                    if (is_link($fullPath)) {
+                        continue;
+                    }
+                    $realTarget = realpath($fullPath);
+                    if ($realTarget === false || strpos($realTarget, $realRoot . DIRECTORY_SEPARATOR) !== 0) {
+                        continue;
+                    }
+
+                    $type = ($isDir && is_dir($realTarget)) ? 'dir' : 'file';
+                    $size = ($type === 'dir') ? self::getDirectorySize($realTarget) : (int) @filesize($realTarget);
+                    $totalBytes += $size;
+                    $items[] = [
+                        'rel_key'  => 'root:' . $entry,
+                        'name'     => $entry,
+                        'scope'    => 'root',
+                        'location' => __('Site Root (/)', 'wp-backup-migrator'),
+                        'type'     => $type,
+                        'size'     => $size,
+                    ];
+                }
+            }
+        }
+
+        if ($rootDir === null && class_exists('WBM\\Storage\\Schema')) {
+            $storageDir = \WBM\Storage\Schema::ensureStorageDirectory();
+            $realStorage = realpath($storageDir);
+            if ($realStorage !== false && !is_link($realStorage) && is_dir($realStorage)) {
+                // Check temp/restore_* directories
+                $tempDir = $realStorage . DIRECTORY_SEPARATOR . 'temp';
+                if (is_dir($tempDir) && !is_link($tempDir)) {
+                    $tempEntries = @scandir($tempDir);
+                    if (is_array($tempEntries)) {
+                        foreach ($tempEntries as $entry) {
+                            if ($entry === '.' || $entry === '..' || strpos($entry, 'restore_') !== 0) {
+                                continue;
+                            }
+                            $jobIdPart = substr($entry, 8);
+                            if (isset($activeIds[$jobIdPart])) {
+                                continue;
+                            }
+                            $fullPath = $tempDir . DIRECTORY_SEPARATOR . $entry;
+                            if (is_link($fullPath) || !is_dir($fullPath)) {
+                                continue;
+                            }
+                            $size = self::getDirectorySize($fullPath);
+                            $totalBytes += $size;
+                            $items[] = [
+                                'rel_key'  => 'temp:' . $entry,
+                                'name'     => $entry,
+                                'scope'    => 'temp',
+                                'location' => __('Plugin Temp', 'wp-backup-migrator'),
+                                'type'     => 'dir',
+                                'size'     => $size,
+                            ];
+                        }
+                    }
+                }
+
+                // Check packages/ for orphan .part or intermediate build files
+                $pkgDir = $realStorage . DIRECTORY_SEPARATOR . 'packages';
+                if (is_dir($pkgDir) && !is_link($pkgDir)) {
+                    $pkgEntries = @scandir($pkgDir);
+                    if (is_array($pkgEntries)) {
+                        foreach ($pkgEntries as $entry) {
+                            if ($entry === '.' || $entry === '..') {
+                                continue;
+                            }
+                            if (!preg_match('/^(?:wbm_backup_([a-f0-9]+)\.(?:zip|wbma)\.part|(?:scan|entries|manifest)_([a-f0-9]+)\.(?:idx|jsonl|tmp))$/', $entry, $m)) {
+                                continue;
+                            }
+                            $tokenId = !empty($m[1]) ? $m[1] : ($m[2] ?? '');
+                            if ($tokenId !== '' && isset($activeIds[$tokenId])) {
+                                continue;
+                            }
+                            $fullPath = $pkgDir . DIRECTORY_SEPARATOR . $entry;
+                            if (is_link($fullPath) || !is_file($fullPath)) {
+                                continue;
+                            }
+                            $size = (int) @filesize($fullPath);
+                            $totalBytes += $size;
+                            $items[] = [
+                                'rel_key'  => 'packages:' . $entry,
+                                'name'     => $entry,
+                                'scope'    => 'packages',
+                                'location' => __('Packages Staging', 'wp-backup-migrator'),
+                                'type'     => 'file',
+                                'size'     => $size,
+                            ];
+                        }
+                    }
+                }
+            }
+        }
+
+        return [
+            'items'       => $items,
+            'count'       => count($items),
+            'total_bytes' => $totalBytes,
+        ];
+    }
+
+    /**
+     * Delete detected leftover migration or orphan files safely.
+     *
+     * @param array       $keys    Optional list of rel_key values to delete (empty deletes all detected).
+     * @param string|null $rootDir Optional root directory override for testing.
+     * @return array
+     */
+    public static function cleanupOrphanMigrationFiles(array $keys = [], $rootDir = null)
+    {
+        $detected = self::detectOrphanMigrationFiles($rootDir);
+        $root = $rootDir ? rtrim((string) $rootDir, '/\\') : rtrim(ABSPATH, '/\\');
+        $realRoot = realpath($root);
+        $realStorage = ($rootDir === null && class_exists('WBM\\Storage\\Schema'))
+            ? realpath(\WBM\Storage\Schema::ensureStorageDirectory())
+            : false;
+
+        $deleted = [];
+        $failed = [];
+        $freedBytes = 0;
+
+        foreach ($detected['items'] as $item) {
+            if (!empty($keys) && !in_array($item['rel_key'], $keys, true)) {
+                continue;
+            }
+
+            $target = null;
+            $baseBoundary = null;
+            if ($item['scope'] === 'root' && $realRoot !== false) {
+                $target = $realRoot . DIRECTORY_SEPARATOR . $item['name'];
+                $baseBoundary = $realRoot . DIRECTORY_SEPARATOR;
+            } elseif ($item['scope'] === 'temp' && $realStorage !== false) {
+                $target = $realStorage . DIRECTORY_SEPARATOR . 'temp' . DIRECTORY_SEPARATOR . $item['name'];
+                $baseBoundary = $realStorage . DIRECTORY_SEPARATOR . 'temp' . DIRECTORY_SEPARATOR;
+            } elseif ($item['scope'] === 'packages' && $realStorage !== false) {
+                $target = $realStorage . DIRECTORY_SEPARATOR . 'packages' . DIRECTORY_SEPARATOR . $item['name'];
+                $baseBoundary = $realStorage . DIRECTORY_SEPARATOR . 'packages' . DIRECTORY_SEPARATOR;
+            }
+
+            if ($target === null || $baseBoundary === null || is_link($target)) {
+                continue;
+            }
+
+            $realTarget = realpath($target);
+            if ($realTarget === false || strpos($realTarget, $baseBoundary) !== 0) {
+                continue;
+            }
+
+            // Persist installer logs before deleting .wbm_installer_logs
+            if ($item['scope'] === 'root' && $item['name'] === '.wbm_installer_logs' && $realStorage !== false) {
+                $destLogDir = $realStorage . DIRECTORY_SEPARATOR . 'logs' . DIRECTORY_SEPARATOR . 'installer';
+                if (is_dir($destLogDir) && !is_link($destLogDir) && is_writable($destLogDir)) {
+                    $logFiles = @scandir($realTarget);
+                    if (is_array($logFiles)) {
+                        foreach ($logFiles as $lf) {
+                            if (substr($lf, -4) === '.log') {
+                                $src = $realTarget . DIRECTORY_SEPARATOR . $lf;
+                                $dst = $destLogDir . DIRECTORY_SEPARATOR . $lf;
+                                if (is_file($src) && !is_link($src) && !is_link($dst)) {
+                                    @copy($src, $dst);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            $ok = ($item['type'] === 'dir' && is_dir($realTarget))
+                ? self::deleteDirectoryRecursive($realTarget)
+                : (is_file($realTarget) && (@unlink($realTarget) || !file_exists($realTarget)));
+
+            if ($ok) {
+                $deleted[] = $item;
+                $freedBytes += (int) $item['size'];
+            } else {
+                $failed[] = $item;
+            }
+        }
+
+        return [
+            'deleted'     => $deleted,
+            'failed'      => $failed,
+            'freed_bytes' => $freedBytes,
+            'remaining'   => self::detectOrphanMigrationFiles($rootDir),
+        ];
+    }
+
+    /**
+     * Display a WordPress admin notice when leftover backup/installer/orphan files remain on disk.
+     *
+     * @return void
+     */
+    public static function renderOrphanFilesAdminNotice()
+    {
+        if (!is_admin() || wp_doing_ajax() || (defined('REST_REQUEST') && REST_REQUEST)) {
+            return;
+        }
+        if (!current_user_can(self::REQUIRED_CAPABILITY)) {
+            return;
+        }
+
+        $currentPage = isset($_GET['page']) ? sanitize_key($_GET['page']) : '';
+        if ($currentPage === self::MENU_SLUG) {
+            return;
+        }
+
+        $orphans = self::detectOrphanMigrationFiles();
+        if (empty($orphans['count'])) {
+            return;
+        }
+
+        $cleanupUrl = admin_url('admin.php?page=' . self::MENU_SLUG . '&view=backups#wbm-orphan-cleanup');
+        $sizeLabel = size_format((int) $orphans['total_bytes']);
+        echo '<div class="notice notice-warning is-dismissible"><p>';
+        echo '<strong>' . esc_html__('WP Backup & Migrator:', 'wp-backup-migrator') . '</strong> ';
+        echo esc_html(sprintf(
+            __('Leftover backup, installer, or orphan files (%1$d item(s), %2$s) were detected on your server and are occupying disk space. Please delete them to keep your site clean and secure.', 'wp-backup-migrator'),
+            (int) $orphans['count'],
+            $sizeLabel ?: '0 B'
+        ));
+        echo ' <a href="' . esc_url($cleanupUrl) . '" class="button button-secondary" style="margin-left:8px;">' . esc_html__('Review & Delete Files →', 'wp-backup-migrator') . '</a>';
+        echo '</p></div>';
+    }
+
+    /**
+     * Calculate total byte size of a directory without following symlinks.
+     *
+     * @param string $dir
+     * @return int
+     */
+    private static function getDirectorySize($dir)
+    {
+        if (!is_dir($dir) || is_link($dir)) {
+            return 0;
+        }
+        $size = 0;
+        $items = @scandir($dir);
+        if (!is_array($items)) {
+            return 0;
+        }
+        foreach ($items as $item) {
+            if ($item === '.' || $item === '..') {
+                continue;
+            }
+            $path = $dir . DIRECTORY_SEPARATOR . $item;
+            if (is_link($path)) {
+                continue;
+            }
+            if (is_dir($path)) {
+                $size += self::getDirectorySize($path);
+            } elseif (is_file($path)) {
+                $size += (int) @filesize($path);
+            }
+        }
+        return $size;
     }
 
     /**

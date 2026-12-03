@@ -118,80 +118,92 @@ class RestorePreflight
             ];
         }
 
-        // 5. Deep inspection of archive entries for path safety
-        $zip = new ZipArchive();
-        $openRes = $zip->open($zipPath, ZipArchive::RDONLY);
-        if ($openRes !== true) {
-            return [
-                'valid'    => false,
-                'errors'   => ["Failed to open archive for entry verification (code: {$openRes})."],
-                'warnings' => [],
-                'package'  => PackageManager::formatPackageResponse($rawPackage),
-                'summary'  => [],
-                'manifest' => null,
-            ];
-        }
-
+        // 5. Deep inspection of archive entries for path safety (dual-format: .wbma and .zip)
         $hasDatabase = false;
         $hasFiles = false;
         $filesCount = 0;
         $uncompressedBytes = 0;
         $seenNormalizedPaths = [];
 
-        try {
-            $numFiles = $zip->numFiles;
-            for ($i = 0; $i < $numFiles; $i++) {
-                $stat = $zip->statIndex($i);
-                if (!$stat || !isset($stat['name'])) {
-                    continue;
-                }
-                $entryName = $stat['name'];
-
-                // Reject null bytes
-                if (strpos($entryName, "\0") !== false) {
-                    $errors[] = "Archive entry contains illegal null byte: `{$entryName}`";
-                    break;
-                }
-
-                // Reject path traversal
-                if (strpos($entryName, '../') !== false || strpos($entryName, '..\\') !== false) {
-                    $errors[] = "Directory traversal detected in archive entry: `{$entryName}`";
-                    break;
-                }
-
-                // Reject absolute paths, Windows drive letters, UNC paths
-                if (strpos($entryName, '/') === 0 || strpos($entryName, '\\') === 0) {
-                    $errors[] = "Absolute entry path detected: `{$entryName}`";
-                    break;
-                }
-                if (preg_match('/^[a-zA-Z]:\\\\/i', $entryName) || (DIRECTORY_SEPARATOR === '\\' && preg_match('/^[a-zA-Z]:/i', $entryName))) {
-                    $errors[] = "Windows drive path detected in archive entry: `{$entryName}`";
-                    break;
-                }
-                if (strpos($entryName, '\\\\') === 0 || strpos($entryName, '//') === 0) {
-                    $errors[] = "UNC network path detected in archive entry: `{$entryName}`";
-                    break;
-                }
-
-                // Normalized uniqueness check
-                $normalized = str_replace('\\', '/', trim($entryName, '/\\'));
-                if (isset($seenNormalizedPaths[strtolower($normalized)])) {
-                    $errors[] = "Duplicate normalized archive entry detected: `{$entryName}`";
-                    break;
-                }
-                $seenNormalizedPaths[strtolower($normalized)] = true;
-
-                if ($entryName === 'database.sql') {
-                    $hasDatabase = true;
-                } elseif ($entryName !== 'manifest.json') {
-                    $hasFiles = true;
-                    $filesCount++;
-                }
-
-                $uncompressedBytes += (int) ($stat['size'] ?? 0);
+        if (\WBM\Archive\WbmArchiveReader::isWbmaFile($zipPath)) {
+            $inspect = \WBM\Archive\WbmArchiveReader::inspectEntries($zipPath);
+            if (empty($inspect['valid'])) {
+                $errors = array_merge($errors, $inspect['errors']);
+            } else {
+                $hasDatabase = !empty($inspect['has_database']);
+                $hasFiles = !empty($inspect['has_files']);
+                $filesCount = (int) $inspect['files_count'];
+                $uncompressedBytes = (int) $inspect['uncompressed_bytes'];
             }
-        } finally {
-            $zip->close();
+        } else {
+            $zip = new ZipArchive();
+            $openRes = $zip->open($zipPath, ZipArchive::RDONLY);
+            if ($openRes !== true) {
+                return [
+                    'valid'    => false,
+                    'errors'   => ["Failed to open archive for entry verification (code: {$openRes})."],
+                    'warnings' => [],
+                    'package'  => PackageManager::formatPackageResponse($rawPackage),
+                    'summary'  => [],
+                    'manifest' => null,
+                ];
+            }
+
+            try {
+                $numFiles = $zip->numFiles;
+                for ($i = 0; $i < $numFiles; $i++) {
+                    $stat = $zip->statIndex($i);
+                    if (!$stat || !isset($stat['name'])) {
+                        continue;
+                    }
+                    $entryName = $stat['name'];
+
+                    // Reject null bytes
+                    if (strpos($entryName, "\0") !== false) {
+                        $errors[] = "Archive entry contains illegal null byte: `{$entryName}`";
+                        break;
+                    }
+
+                    // Reject path traversal
+                    if (strpos($entryName, '../') !== false || strpos($entryName, '..\\') !== false) {
+                        $errors[] = "Directory traversal detected in archive entry: `{$entryName}`";
+                        break;
+                    }
+
+                    // Reject absolute paths, Windows drive letters, UNC paths
+                    if (strpos($entryName, '/') === 0 || strpos($entryName, '\\') === 0) {
+                        $errors[] = "Absolute entry path detected: `{$entryName}`";
+                        break;
+                    }
+                    if (preg_match('/^[a-zA-Z]:\\\\/i', $entryName) || (DIRECTORY_SEPARATOR === '\\' && preg_match('/^[a-zA-Z]:/i', $entryName))) {
+                        $errors[] = "Windows drive path detected in archive entry: `{$entryName}`";
+                        break;
+                    }
+                    if (strpos($entryName, '\\\\') === 0 || strpos($entryName, '//') === 0) {
+                        $errors[] = "UNC network path detected in archive entry: `{$entryName}`";
+                        break;
+                    }
+
+                    // Normalized uniqueness check
+                    $normalized = str_replace('\\', '/', trim($entryName, '/\\'));
+                    if (isset($seenNormalizedPaths[strtolower($normalized)])) {
+                        $errors[] = "Duplicate normalized archive entry detected: `{$entryName}`";
+                        break;
+                    }
+                    $seenNormalizedPaths[strtolower($normalized)] = true;
+
+                    if ($entryName === 'database.sql') {
+                        $hasDatabase = true;
+                    } elseif ($entryName !== 'manifest.json') {
+                        $hasFiles = true;
+                        $filesCount++;
+                    }
+
+                    $uncompressedBytes += (int) ($stat['size'] ?? 0);
+                }
+            } finally {
+                $zip->close();
+            }
         }
 
         if (!empty($errors)) {

@@ -73,6 +73,7 @@ class Plugin
         // Post-migration root cleanup & redirect (Batch 12).
         if (class_exists('WBM\\Admin\\AdminMenu')) {
             add_action('admin_init', ['WBM\\Admin\\AdminMenu', 'handlePostMigrationCleanup']);
+            add_action('admin_notices', ['WBM\\Admin\\AdminMenu', 'renderOrphanFilesAdminNotice']);
         }
     }
 

@@ -62,24 +62,32 @@ class RestoreEngine
                 $stageState['zip_path'] = $zipPath;
                 $stageState['manifest'] = $preflight['manifest'];
                 $stageState['summary'] = $preflight['summary'];
+                $counters['files_total'] = (int) ($preflight['summary']['files_count'] ?? 0);
+                $counters['bytes_total'] = (float) ($preflight['summary']['uncompressed_bytes'] ?? 0);
+                $counters['files_processed'] = 0;
+                $counters['bytes_processed'] = 0.0;
 
                 // If restore includes database, extract database.sql to staging first
                 if ($restoreMode === 'full' || $restoreMode === 'database') {
                     $stagingDir = FileRestorer::getStagingDirectory($jobId);
                     $sqlStagedPath = $stagingDir . '/database.sql';
 
-                    $zip = new ZipArchive();
-                    if ($zip->open($zipPath, ZipArchive::RDONLY) === true) {
-                        $sqlStream = $zip->getStream('database.sql');
-                        if ($sqlStream) {
-                            $outFp = @fopen($sqlStagedPath, 'wb');
-                            if ($outFp) {
-                                stream_copy_to_stream($sqlStream, $outFp);
-                                fclose($outFp);
+                    if (\WBM\Archive\WbmArchiveReader::isWbmaFile($zipPath)) {
+                        \WBM\Archive\WbmArchiveReader::extractDatabaseSql($zipPath, $sqlStagedPath);
+                    } else {
+                        $zip = new ZipArchive();
+                        if ($zip->open($zipPath, ZipArchive::RDONLY) === true) {
+                            $sqlStream = $zip->getStream('database.sql');
+                            if ($sqlStream) {
+                                $outFp = @fopen($sqlStagedPath, 'wb');
+                                if ($outFp) {
+                                    stream_copy_to_stream($sqlStream, $outFp);
+                                    fclose($outFp);
+                                }
+                                fclose($sqlStream);
                             }
-                            fclose($sqlStream);
+                            $zip->close();
                         }
-                        $zip->close();
                     }
 
                     if (!file_exists($sqlStagedPath)) {
@@ -163,6 +171,11 @@ class RestoreEngine
                 $stageState['extract_cursor'] = $extractResult['cursor'];
                 $counters['files_extracted'] = $extractResult['cursor']['files_extracted'];
                 $counters['bytes_extracted'] = $extractResult['cursor']['bytes_extracted'];
+                $counters['files_processed'] = (int) $extractResult['cursor']['files_extracted'];
+                $counters['bytes_processed'] = (float) $extractResult['cursor']['bytes_extracted'];
+                if (!empty($extractResult['cursor']['total_entries'])) {
+                    $counters['files_total'] = (int) $extractResult['cursor']['total_entries'];
+                }
 
                 if (!$extractResult['success']) {
                     $job['status'] = 'failed';
@@ -174,40 +187,82 @@ class RestoreEngine
                 }
 
                 if ($extractResult['done']) {
-                    Logger::info("File extraction to staging completed ({$counters['files_extracted']} files). Synchronizing to destination...", $jobId, 'file_extraction');
-
-                    // Synchronize staged files to live site
                     $extractedList = $extractResult['cursor']['extracted_list'] ?? [];
-                    $syncResult = FileRestorer::syncStagedFiles($jobId, $extractedList, $destinationRoot);
-
-                    if (!$syncResult['success']) {
-                        $job['status'] = 'failed';
-                        $job['error_message'] = $syncResult['error'] ?? 'File synchronization failed.';
-                        $job['error_code'] = 'FILE_SYNC_ERROR';
-                        Logger::error("Restore file synchronization failed: " . $job['error_message'], $jobId, 'file_sync');
-                        FileRestorer::cleanupStaging($jobId);
-                        break;
+                    $stageState['extracted_list'] = $extractedList;
+                    $stageState['sync_cursor'] = [];
+                    if (isset($stageState['extract_cursor']['extracted_list'])) {
+                        $stageState['extract_cursor']['extracted_list'] = [];
+                    }
+                    if (isset($stageState['extract_cursor']['seen_paths'])) {
+                        $stageState['extract_cursor']['seen_paths'] = [];
                     }
 
-                    $counters['files_synced'] = $syncResult['synced_count'];
-                    Logger::info("File synchronization completed ({$counters['files_synced']} files synced to destination).", $jobId, 'file_sync');
-                    $job['stage'] = 'post_checks';
-                    $job['progress_percent'] = 95.0;
+                    $job['stage'] = 'file_sync';
+                    $job['progress_percent'] = ($restoreMode === 'full') ? 85.0 : 80.0;
+                    Logger::info("File extraction to staging completed ({$counters['files_extracted']} files). Starting file synchronization to destination...", $jobId, 'file_extraction');
+                    break; // Yield slice so UI immediately reflects file_sync stage
                 } else {
                     $pct = $extractResult['cursor']['progress_pct'] ?? 0;
                     $basePct = ($restoreMode === 'full') ? 50.0 : 10.0;
-                    $scale = ($restoreMode === 'full') ? 0.45 : 0.85;
+                    $scale = ($restoreMode === 'full') ? 0.35 : 0.70;
                     $job['progress_percent'] = round($basePct + ($pct * $scale), 1);
                     Logger::info("File extraction slice progress: {$pct}% ({$counters['files_extracted']} files staged).", $jobId, 'file_extraction');
                     break; // Yield slice
                 }
-
-                continue;
             }
 
-            // 4. Stage: Post Checks & Cleanup
+            // 3b. Stage: Time-sliced File Synchronization (staging -> live destination)
+            if ($stage === 'file_sync') {
+                $extractedList = $stageState['extracted_list'] ?? [];
+                $syncCursor = $stageState['sync_cursor'] ?? [];
+                $remaining = $budgetSeconds - (microtime(true) - $startTime);
+
+                $syncResult = FileRestorer::syncStagedFilesSlice($jobId, $extractedList, $syncCursor, $destinationRoot, max(3.0, $remaining));
+                $stageState['sync_cursor'] = $syncResult['cursor'];
+                $counters['files_synced'] = $syncResult['synced_count'];
+                $counters['files_processed'] = (int) $syncResult['synced_count'];
+                if (!empty($syncResult['cursor']['total'])) {
+                    $counters['files_total'] = (int) $syncResult['cursor']['total'];
+                }
+
+                if (!$syncResult['success']) {
+                    $job['status'] = 'failed';
+                    $job['error_message'] = $syncResult['error'] ?? 'File synchronization failed.';
+                    $job['error_code'] = 'FILE_SYNC_ERROR';
+                    Logger::error("Restore file synchronization failed: " . $job['error_message'], $jobId, 'file_sync');
+                    FileRestorer::cleanupStaging($jobId);
+                    break;
+                }
+
+                if ($syncResult['done']) {
+                    unset($stageState['extracted_list'], $stageState['sync_cursor']);
+                    Logger::info("File synchronization completed ({$counters['files_synced']} files synced to destination). Cleaning up temporary staging files...", $jobId, 'file_sync');
+                    $job['stage'] = 'post_checks';
+                    $job['progress_percent'] = 95.0;
+                    break; // Yield slice so UI immediately reflects post_checks cleanup
+                } else {
+                    $pct = $syncResult['cursor']['progress_pct'] ?? 0;
+                    $totalToSync = (int) ($syncResult['cursor']['total'] ?? count($extractedList));
+                    $basePct = ($restoreMode === 'full') ? 85.0 : 80.0;
+                    $scale = ($restoreMode === 'full') ? 0.10 : 0.15;
+                    $job['progress_percent'] = round($basePct + ($pct * $scale), 1);
+                    Logger::info("File synchronization progress: {$pct}% ({$counters['files_synced']}/{$totalToSync} files synced).", $jobId, 'file_sync');
+                    break; // Yield slice
+                }
+            }
+
+            // 4. Stage: Post Checks & Time-sliced Staging Cleanup
             if ($stage === 'post_checks') {
-                FileRestorer::cleanupStaging($jobId);
+                $remaining = $budgetSeconds - (microtime(true) - $startTime);
+                $cleanRes = FileRestorer::cleanupStagingSlice($jobId, max(3.0, $remaining));
+                $counters['staging_files_cleaned'] = (int) ($counters['staging_files_cleaned'] ?? 0) + (int) $cleanRes['deleted_count'];
+
+                if (!$cleanRes['done']) {
+                    $currentPct = (float) ($job['progress_percent'] ?? 95.0);
+                    $job['progress_percent'] = min(99.0, round(max(95.0, $currentPct) + 0.5, 1));
+                    Logger::info("Cleaning up temporary staging files ({$counters['staging_files_cleaned']} items removed so far)...", $jobId, 'post_checks');
+                    break; // Yield slice
+                }
 
                 // Flush cache if available
                 if (function_exists('wp_cache_flush')) {

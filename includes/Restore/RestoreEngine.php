@@ -60,7 +60,11 @@ class RestoreEngine
                 $zipPath = $package['file_path'];
 
                 $stageState['zip_path'] = $zipPath;
-                $stageState['manifest'] = $preflight['manifest'];
+                $manifestForState = $preflight['manifest'];
+                if (is_array($manifestForState) && \WBM\Archive\WbmArchiveReader::isWbmaFile($zipPath)) {
+                    unset($manifestForState['entries']);
+                }
+                $stageState['manifest'] = $manifestForState;
                 $stageState['summary'] = $preflight['summary'];
                 $counters['files_total'] = (int) ($preflight['summary']['files_count'] ?? 0);
                 $counters['bytes_total'] = (float) ($preflight['summary']['uncompressed_bytes'] ?? 0);

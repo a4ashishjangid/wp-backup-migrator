@@ -142,15 +142,16 @@ body.toplevel_page_wp-backup-migrator div.error:not(.components-notice) {
 }
 
 .wbm-brand-logo {
-    width: 34px;
-    height: 34px;
+    width: 36px;
+    height: 36px;
     border-radius: var(--wbm-radius-md);
-    background: var(--wbm-primary);
-    color: #ffffff;
+    background: transparent;
+    color: var(--wbm-primary);
     display: inline-flex;
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
+    overflow: hidden;
 }
 
 .wbm-brand-logo .dashicons {
@@ -360,10 +361,29 @@ body.toplevel_page_wp-backup-migrator div.error:not(.components-notice) {
 }
 
 .wbm-main-content {
+    position: relative;
     padding: 24px;
     flex: 1;
     min-width: 0;
     color: var(--wbm-text);
+}
+
+.wbm-main-content::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background-image: var(--wbm-watermark-url, none);
+    background-repeat: no-repeat;
+    background-position: center center;
+    background-size: 420px 420px;
+    opacity: 0.05;
+    pointer-events: none;
+    z-index: 0;
+}
+
+.wbm-main-content > * {
+    position: relative;
+    z-index: 1;
 }
 
 /* Typography & Shared Headings inside WBM */
@@ -1803,7 +1823,76 @@ body.toplevel_page_wp-backup-migrator div.error:not(.components-notice) {
     white-space: pre;
 }
 
+/* Unified Loader Spinner & Animated Progress Bar (matches Live Restore Monitor) */
+.wbm-loader-spinner {
+    width: 16px;
+    height: 16px;
+    border: 2.5px solid rgba(37, 99, 235, 0.22);
+    border-top-color: var(--wbm-primary, #2563eb);
+    border-radius: 50%;
+    display: inline-block;
+    animation: wbm-spin 0.75s linear infinite;
+    flex-shrink: 0;
+}
+
+.wbm-loader-spinner.sm {
+    width: 13px;
+    height: 13px;
+    border-width: 2px;
+}
+
+@keyframes wbm-spin {
+    to { transform: rotate(360deg); }
+}
+
+.wbm-progress-track {
+    background: var(--wbm-border, #e2e8f0);
+    height: 12px;
+    border-radius: 999px;
+    overflow: hidden;
+}
+
+.wbm-progress-fill {
+    height: 100%;
+    background-color: var(--wbm-primary, #2563eb);
+    background-image: linear-gradient(
+        45deg,
+        rgba(255, 255, 255, 0.2) 25%,
+        transparent 25%,
+        transparent 50%,
+        rgba(255, 255, 255, 0.2) 50%,
+        rgba(255, 255, 255, 0.2) 75%,
+        transparent 75%,
+        transparent
+    );
+    background-size: 24px 24px;
+    animation: wbm-stripes 1s linear infinite;
+    transition: width 0.35s ease;
+    border-radius: 999px;
+}
+
+.wbm-progress-fill.is-done {
+    background-color: var(--wbm-success, #16a34a);
+    background-image: none;
+    animation: none;
+}
+
+.wbm-progress-fill.is-fail {
+    background-color: var(--wbm-danger, #dc2626);
+    background-image: none;
+    animation: none;
+}
+
+@keyframes wbm-stripes {
+    from { background-position: 24px 0; }
+    to { background-position: 0 0; }
+}
+
 @media (prefers-reduced-motion: reduce) {
+    .wbm-loader-spinner,
+    .wbm-progress-fill {
+        animation: none !important;
+    }
     .wbm-shell,
     .wbm-sidebar,
     .wbm-nav-item,

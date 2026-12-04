@@ -183,6 +183,10 @@ class BackgroundRunner
      */
     private static function spawnCron()
     {
+        if (defined('DOING_CRON') && DOING_CRON && function_exists('delete_transient')) {
+            // Clear doing_cron lock so the next slice can chain immediately without waiting 60s
+            delete_transient('doing_cron');
+        }
         if (function_exists('spawn_cron')) {
             spawn_cron();
         }

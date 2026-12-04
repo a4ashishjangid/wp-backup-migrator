@@ -72,19 +72,18 @@ export default function DashboardView({ onNavigate }) {
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '16px', flexWrap: 'wrap' }}>
                             <div style={{ minWidth: 0, flex: 1 }}>
                                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '6px' }}>
+                                    <span className="wbm-loader-spinner sm" />
                                     <StatusBadge status={activeJobs[0].status} label={activeJobs[0].stage} />
                                     <strong style={{ fontSize: '14px' }}>{activeJobs[0].name}</strong>
                                     <span className="wbm-tabular" style={{ fontSize: '13px', fontWeight: 700, color: 'var(--wbm-primary)' }}>
                                         {activeJobs[0].progress_percent}%
                                     </span>
                                 </div>
-                                <div style={{ background: 'var(--wbm-border)', borderRadius: '999px', height: '6px', overflow: 'hidden' }}>
+                                <div className="wbm-progress-track" style={{ height: '8px' }}>
                                     <div
+                                        className="wbm-progress-fill"
                                         style={{
-                                            background: 'var(--wbm-primary)',
-                                            height: '100%',
                                             width: `${Math.min(100, Math.max(3, activeJobs[0].progress_percent || 0))}%`,
-                                            transition: 'width 0.35s ease',
                                         }}
                                     />
                                 </div>

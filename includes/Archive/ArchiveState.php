@@ -102,6 +102,7 @@ class ArchiveState
             'manifest_offset'        => 0,
             'queue'                  => [''],          // Directory traversal queue for files/scan phase
             'entries_count'          => 0,
+            'scan_indexed_files'     => 0,
             'total_bytes'            => 0,
             'processed_files'        => 0,
             'processed_bytes'        => 0,

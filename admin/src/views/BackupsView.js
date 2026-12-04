@@ -358,6 +358,10 @@ export default function BackupsView({ onNavigate }) {
                 const errMsg = (data.errors && data.errors.join('; ')) || data.error || data.message || `HTTP ${res.status}`;
                 throw new Error(errMsg);
             }
+            if (data.monitor_url) {
+                window.location.href = data.monitor_url;
+                return;
+            }
             setActiveRestoreJob(data);
         } catch (err) {
             setPreflightError(err.message);
@@ -541,17 +545,18 @@ export default function BackupsView({ onNavigate }) {
                     </CardHeader>
                     <CardBody>
                         <div style={{ marginBottom: '12px' }}>
-                            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px', fontSize: '13px' }}>
-                                <span><strong>{__('Current Stage:', 'wp-backup-migrator')}</strong> {activeBackupJob.stage || 'initializing'}</span>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px', fontSize: '13px' }}>
+                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                                    <span className="wbm-loader-spinner sm" />
+                                    <strong>{__('Current Stage:', 'wp-backup-migrator')}</strong> {activeBackupJob.stage || 'initializing'}
+                                </span>
                                 <span><strong>{activeBackupJob.progress_percent || 0}%</strong></span>
                             </div>
-                            <div style={{ background: 'var(--wbm-border)', borderRadius: '4px', height: '10px', overflow: 'hidden' }}>
+                            <div className="wbm-progress-track">
                                 <div
+                                    className="wbm-progress-fill"
                                     style={{
-                                        background: 'var(--wbm-primary)',
-                                        height: '100%',
                                         width: `${Math.min(100, Math.max(3, activeBackupJob.progress_percent || 0))}%`,
-                                        transition: 'width 0.4s ease',
                                     }}
                                 />
                             </div>
@@ -812,8 +817,11 @@ export default function BackupsView({ onNavigate }) {
                                     <span style={{ fontSize: '11px', textTransform: 'uppercase', color: 'var(--wbm-text-muted)', fontWeight: 600 }}>
                                         {__('Restore Stage', 'wp-backup-migrator')}
                                     </span>
-                                    <h3 style={{ margin: '2px 0 0', textTransform: 'uppercase', color: 'var(--wbm-primary)' }}>
-                                        {activeRestoreJob.stage}
+                                    <h3 style={{ margin: '2px 0 0', textTransform: 'uppercase', color: 'var(--wbm-primary)', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                        {!['completed', 'failed', 'cancelled'].includes(activeRestoreJob.status) && (
+                                            <span className="wbm-loader-spinner" />
+                                        )}
+                                        <span>{activeRestoreJob.stage}</span>
                                     </h3>
                                 </div>
                                 <div style={{ textAlign: 'right' }}>
@@ -824,13 +832,11 @@ export default function BackupsView({ onNavigate }) {
                             </div>
 
                             {/* Progress Bar */}
-                            <div style={{ background: 'var(--wbm-border)', height: '14px', borderRadius: '7px', overflow: 'hidden', marginBottom: '16px' }}>
+                            <div className="wbm-progress-track" style={{ height: '14px', marginBottom: '16px' }}>
                                 <div
+                                    className={`wbm-progress-fill ${activeRestoreJob.status === 'failed' ? 'is-fail' : (activeRestoreJob.status === 'completed' ? 'is-done' : '')}`}
                                     style={{
-                                        background: activeRestoreJob.status === 'failed' ? 'var(--wbm-danger)' : (activeRestoreJob.status === 'completed' ? 'var(--wbm-success)' : 'var(--wbm-primary)'),
-                                        height: '100%',
                                         width: `${activeRestoreJob.progress_percent}%`,
-                                        transition: 'width 0.3s ease',
                                     }}
                                 />
                             </div>

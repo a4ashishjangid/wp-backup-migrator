@@ -98,9 +98,14 @@ class SqlImporter
         $inBacktick = false;
         $inLineComment = false;
         $inBlockComment = false;
+        $escapeNext = false;
+        $pendingSingleQuote = false;
+        $pendingDoubleQuote = false;
 
         $statementBuffer = '';
         $bufferStartOffset = $offset;
+        $currentTable = isset($cursor['current_table']) ? (string) $cursor['current_table'] : '';
+        $optionsTable = isset($wpdb->options) ? strtolower($wpdb->options) : strtolower($wpdb->prefix . 'options');
 
         // Plugin persistence tables to preserve
         $tableJobs = Schema::getTableName(Schema::TABLE_JOBS);
@@ -114,8 +119,10 @@ class SqlImporter
 
         try {
             while (!feof($fp)) {
-                // Check time budget before reading next chunk
-                if ((microtime(true) - $startTime) >= $budgetSeconds && $lastCompletedOffset > $offset) {
+                // Check time budget before reading next chunk (never yield mid-wp_options so WP-Cron can boot)
+                $elapsedNow = microtime(true) - $startTime;
+                $inOptionsTable = ($currentTable !== '' && strtolower($currentTable) === $optionsTable);
+                if ($elapsedNow >= $budgetSeconds && $lastCompletedOffset > $offset && (!$inOptionsTable || $elapsedNow >= 45.0)) {
                     break;
                 }
 
@@ -161,45 +168,83 @@ class SqlImporter
 
                     // 3. String & Identifier Literal Handling
                     if ($inSingleQuote) {
-                        $statementBuffer .= $char;
-                        if ($char === '\\') {
-                            // Backslash escape inside string: consume next character
-                            if ($i + 1 < $chunkLen) {
-                                $i++;
-                                $currentBytePos++;
-                                $statementBuffer .= $chunk[$i];
-                            }
-                        } elseif ($char === "'") {
-                            // Check for doubled single quote escape: ''
-                            if ($i + 1 < $chunkLen && $chunk[$i + 1] === "'") {
-                                $i++;
-                                $currentBytePos++;
+                        if ($pendingSingleQuote) {
+                            $pendingSingleQuote = false;
+                            if ($char === "'") {
                                 $statementBuffer .= "'";
-                            } else {
-                                $inSingleQuote = false;
+                                continue;
                             }
+                            $inSingleQuote = false;
+                            // Fall through to process $char outside single quote
+                        } else {
+                            $statementBuffer .= $char;
+                            if ($escapeNext) {
+                                $escapeNext = false;
+                                continue;
+                            }
+                            if ($char === '\\') {
+                                if ($i + 1 < $chunkLen) {
+                                    $i++;
+                                    $currentBytePos++;
+                                    $statementBuffer .= $chunk[$i];
+                                } else {
+                                    $escapeNext = true;
+                                }
+                            } elseif ($char === "'") {
+                                if ($i + 1 < $chunkLen) {
+                                    if ($chunk[$i + 1] === "'") {
+                                        $i++;
+                                        $currentBytePos++;
+                                        $statementBuffer .= "'";
+                                    } else {
+                                        $inSingleQuote = false;
+                                    }
+                                } else {
+                                    $pendingSingleQuote = true;
+                                }
+                            }
+                            continue;
                         }
-                        continue;
                     }
 
                     if ($inDoubleQuote) {
-                        $statementBuffer .= $char;
-                        if ($char === '\\') {
-                            if ($i + 1 < $chunkLen) {
-                                $i++;
-                                $currentBytePos++;
-                                $statementBuffer .= $chunk[$i];
-                            }
-                        } elseif ($char === '"') {
-                            if ($i + 1 < $chunkLen && $chunk[$i + 1] === '"') {
-                                $i++;
-                                $currentBytePos++;
+                        if ($pendingDoubleQuote) {
+                            $pendingDoubleQuote = false;
+                            if ($char === '"') {
                                 $statementBuffer .= '"';
-                            } else {
-                                $inDoubleQuote = false;
+                                continue;
                             }
+                            $inDoubleQuote = false;
+                            // Fall through to process $char outside double quote
+                        } else {
+                            $statementBuffer .= $char;
+                            if ($escapeNext) {
+                                $escapeNext = false;
+                                continue;
+                            }
+                            if ($char === '\\') {
+                                if ($i + 1 < $chunkLen) {
+                                    $i++;
+                                    $currentBytePos++;
+                                    $statementBuffer .= $chunk[$i];
+                                } else {
+                                    $escapeNext = true;
+                                }
+                            } elseif ($char === '"') {
+                                if ($i + 1 < $chunkLen) {
+                                    if ($chunk[$i + 1] === '"') {
+                                        $i++;
+                                        $currentBytePos++;
+                                        $statementBuffer .= '"';
+                                    } else {
+                                        $inDoubleQuote = false;
+                                    }
+                                } else {
+                                    $pendingDoubleQuote = true;
+                                }
+                            }
+                            continue;
                         }
-                        continue;
                     }
 
                     if ($inBacktick) {
@@ -281,6 +326,7 @@ class SqlImporter
                                 // Track table name if this creates/inserts into a table
                                 if (preg_match('/(?:CREATE\s+TABLE|INSERT\s+INTO|DROP\s+TABLE\s+IF\s+EXISTS)\s+[`\'"]?([a-zA-Z0-9_]+)[`\'"]?/i', $rawSql, $tMatch)) {
                                     $tableName = $tMatch[1];
+                                    $currentTable = $tableName;
                                     if (!in_array($tableName, $tablesImported, true)) {
                                         $tablesImported[] = $tableName;
                                     }
@@ -317,8 +363,10 @@ class SqlImporter
                             $statementsCount++;
                         }
 
-                        // Check if time budget reached after completing a statement
-                        if ((microtime(true) - $startTime) >= $budgetSeconds) {
+                        // Check if time budget reached after completing a statement (never yield mid-wp_options)
+                        $elapsedNow = microtime(true) - $startTime;
+                        $inOptionsTable = ($currentTable !== '' && strtolower($currentTable) === $optionsTable);
+                        if ($elapsedNow >= $budgetSeconds && (!$inOptionsTable || $elapsedNow >= 45.0)) {
                             break 2;
                         }
 
@@ -358,6 +406,7 @@ class SqlImporter
                     'file_size'       => $fileSize,
                     'statements'      => $statementsCount,
                     'tables_imported' => $tablesImported,
+                    'current_table'   => $currentTable,
                     'progress_pct'    => $progressPct,
                 ],
             ];

@@ -288,19 +288,7 @@ class PreBackupScanner
                 if (!empty($requestedTables)) {
                     $activeTableNames = TableManager::validateTables($requestedTables);
                 } else {
-                    foreach ($sortedTables as $st) {
-                    if (in_array($st['name'], $activeTableNames, true)) {
-                        $dbArchiveData['tables'][] = [
-                            'name'          => $st['name'],
-                            'rows'          => (int) ($st['rows'] ?? 0),
-                            'size_bytes'    => (int) ($st['total_size_bytes'] ?? 0),
-                            'size_fmt'      => self::formatBytes($st['total_size_bytes'] ?? 0),
-                            'has_uppercase' => (bool) preg_match('/[A-Z]/', $st['name']),
-                        ];
-                    }
-                }
-
-                foreach ($discoveredTables as $t) {
+                    foreach ($discoveredTables as $t) {
                         if (!$t['is_view']) {
                             $activeTableNames[] = $t['name'];
                         }
@@ -382,13 +370,13 @@ class PreBackupScanner
             $token = ScannerState::generateToken();
             $scanState = ScannerState::createInitialState($token, $userId ?: 1, []);
 
-            // Execute scan slices up to 6.0 seconds budget to inspect files
+            // Execute scan slices up to 20.0 seconds budget to inspect files
             $scanStart = microtime(true);
             $iterations = 0;
-            while ($scanState['status'] !== 'completed' && $scanState['status'] !== 'partial' && $iterations < 10) {
-                $scanner->executeSlice($scanState, 4.0);
+            while ($scanState['status'] !== 'completed' && $scanState['status'] !== 'partial' && $iterations < 20) {
+                $scanner->executeSlice($scanState, 5.0);
                 $iterations++;
-                if ((microtime(true) - $scanStart) > 6.0) {
+                if ((microtime(true) - $scanStart) > 20.0) {
                     break;
                 }
             }
@@ -416,8 +404,8 @@ class PreBackupScanner
                 $warnings[] = $unreadableMsg;
             }
 
-            if ($scanState['status'] === 'partial') {
-                $notices[] = __('Scan yielded after time budget. Estimated file size based on partial traversal.', 'wp-backup-migrator');
+            if ($scanState['status'] !== 'completed') {
+                $notices[] = __('Scan yielded after time or queue budget. Estimated file size based on partial traversal.', 'wp-backup-migrator');
                 if ($filesArchiveStatus === 'good') {
                     $filesArchiveStatus = 'notice';
                 }

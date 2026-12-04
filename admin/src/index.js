@@ -4,8 +4,13 @@ import App from './App';
 import './index.css';
 
 // Ensure window.sprintf references the official WordPress i18n sprintf function for any global consumers
-if (typeof window !== 'undefined' && !window.sprintf) {
-    window.sprintf = sprintf;
+if (typeof window !== 'undefined') {
+    if (!window.sprintf) {
+        window.sprintf = sprintf;
+    }
+    if (!window.__wbmPageLoadLocalMs) {
+        window.__wbmPageLoadLocalMs = Date.now();
+    }
 }
 
 document.addEventListener('DOMContentLoaded', () => {

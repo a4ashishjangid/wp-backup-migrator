@@ -80,12 +80,17 @@ if (file_exists(WBM_DONE_LOCK)) {
          '<div style="display:flex;gap:12px;align-items:center;margin-top:24px;flex-wrap:wrap;">' .
          '<a href="./wp-admin/admin.php?page=wp-backup-migrator" class="btn btn-primary">Admin Login &amp; Auto-Cleanup &rarr;</a>' .
          '<a href="./" class="btn btn-outline">Visit Website</a>' .
-         '<form method="POST" onsubmit="return confirm(\'Are you sure you want to unlock this installer and restore the backup again? This will allow you to overwrite or re-deploy the database and files.\');" style="margin:0;">' .
+         '<button type="button" class="btn btn-outline" onclick="document.getElementById(\'wbm-unlock-confirm\').style.display=\'block\';this.style.display=\'none\';">&#8634; Restore Backup Again / Re-run Installer</button>' .
+         '</div>' .
+         '<div id="wbm-unlock-confirm" style="display:none;margin-top:16px;padding:14px 16px;background:#fff8e5;border:1px solid #f0d78c;border-radius:8px;">' .
+         '<p style="margin:0 0 10px;font-size:13px;color:#7a5d00;"><strong>Confirm Re-run:</strong> Unlocking will allow overwriting or re-deploying the database and site files.</p>' .
+         '<form method="POST" style="display:flex;gap:10px;align-items:center;margin:0;">' .
          '<input type="hidden" name="action" value="unlock_installer">' .
-         '<button type="submit" class="btn btn-outline">&#8634; Restore Backup Again / Re-run Installer</button>' .
+         '<button type="submit" class="btn btn-primary">Yes, Unlock &amp; Re-run</button>' .
+         '<button type="button" class="btn btn-outline" onclick="document.getElementById(\'wbm-unlock-confirm\').style.display=\'none\';">Cancel</button>' .
          '</form>' .
          '</div>' .
-         '</div></body></html>';
+         '</body></html>';
     exit;
 }
 
@@ -2711,151 +2716,209 @@ class WbmStandaloneInstaller
     <title>WP Backup &amp; Migrator — Standalone Installer</title>
     <style>
         :root {
-            --primary: #2271b1;
-            --primary-hover: #135e96;
-            --success: #008a20;
-            --danger: #d63638;
-            --warning: #dba617;
-            --text-dark: #1d2327;
-            --text-muted: #646970;
-            --border: #c3c4c7;
-            --bg-light: #f0f2f5;
+            --primary: #2563eb;
+            --primary-hover: #1d4ed8;
+            --primary-soft: #eff6ff;
+            --success: #16a34a;
+            --danger: #dc2626;
+            --warning: #d97706;
+            --text-dark: #0f172a;
+            --text-muted: #64748b;
+            --border: #e2e8f0;
+            --bg-light: #f1f5f9;
             --card-bg: #ffffff;
         }
         * { box-sizing: border-box; margin: 0; padding: 0; }
         body {
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen-Sans, Ubuntu, Cantarell, "Helvetica Neue", sans-serif;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, "Helvetica Neue", sans-serif;
             background: var(--bg-light);
             color: var(--text-dark);
-            line-height: 1.5;
+            line-height: 1.55;
             display: flex;
             flex-direction: column;
             min-height: 100vh;
+            -webkit-font-smoothing: antialiased;
         }
         .header {
-            background: #1d2327;
+            background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
             color: #fff;
-            padding: 16px 24px;
+            padding: 16px 28px;
             display: flex;
             align-items: center;
             justify-content: space-between;
+            box-shadow: 0 2px 10px rgba(15, 23, 42, 0.14);
         }
-        .header-title { font-size: 18px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
-        .header-badge { font-size: 11px; background: rgba(255,255,255,0.2); padding: 2px 8px; border-radius: 12px; }
+        .header-title { font-size: 17px; font-weight: 700; display: flex; align-items: center; gap: 10px; letter-spacing: -0.01em; }
+        .header-badge { font-size: 11px; font-weight: 600; background: rgba(255,255,255,0.14); border: 1px solid rgba(255,255,255,0.18); padding: 3px 10px; border-radius: 999px; }
         .main-container {
-            max-width: 780px;
+            max-width: 820px;
             width: 100%;
             margin: 32px auto;
-            padding: 0 16px;
+            padding: 0 18px;
             flex: 1;
         }
         .stepper {
             display: flex;
+            gap: 6px;
             background: var(--card-bg);
-            border-radius: 8px;
-            box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 6px;
+            box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
             margin-bottom: 24px;
             overflow-x: auto;
         }
         .step {
             flex: 1;
             text-align: center;
-            padding: 14px 8px;
+            padding: 10px 10px;
             font-size: 13px;
             font-weight: 500;
             color: var(--text-muted);
-            border-bottom: 3px solid transparent;
-            min-width: 110px;
+            border-radius: 8px;
+            min-width: 115px;
+            transition: all 0.2s ease;
         }
-        .step.active { color: var(--primary); border-bottom-color: var(--primary); font-weight: 600; }
-        .step.completed { color: var(--success); border-bottom-color: var(--success); }
+        .step.active { color: var(--primary); background: var(--primary-soft); font-weight: 700; }
+        .step.completed { color: var(--success); background: #f0fdf4; font-weight: 600; }
         .card {
             background: var(--card-bg);
-            border-radius: 8px;
-            box-shadow: 0 1px 4px rgba(0,0,0,0.08);
-            padding: 28px;
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            box-shadow: 0 4px 16px rgba(15, 23, 42, 0.05);
+            padding: 30px;
             margin-bottom: 24px;
         }
-        .card-title { font-size: 20px; font-weight: 600; margin-bottom: 8px; }
-        .card-desc { font-size: 14px; color: var(--text-muted); margin-bottom: 20px; }
+        .card-title { font-size: 20px; font-weight: 700; letter-spacing: -0.015em; margin-bottom: 6px; color: var(--text-dark); }
+        .card-desc { font-size: 14px; color: var(--text-muted); margin-bottom: 22px; }
         .form-group { margin-bottom: 18px; }
-        .form-group label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+        .form-group label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; color: #334155; }
         .form-group input, .form-group select {
             width: 100%;
             padding: 10px 12px;
-            border: 1px solid var(--border);
-            border-radius: 4px;
+            border: 1px solid #cbd5e1;
+            border-radius: 8px;
             font-size: 14px;
+            color: var(--text-dark);
+            background: #fff;
+            transition: border-color 0.15s ease, box-shadow 0.15s ease;
         }
         .form-group input:focus, .form-group select:focus {
             outline: none;
             border-color: var(--primary);
-            box-shadow: 0 0 0 1px var(--primary);
+            box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.15);
         }
-        .form-group .hint { font-size: 12px; color: var(--text-muted); margin-top: 4px; }
+        .form-group input:disabled, .form-group select:disabled {
+            background: #f8fafc;
+            color: var(--text-muted);
+            cursor: not-allowed;
+        }
+        .form-group .hint { font-size: 12px; color: var(--text-muted); margin-top: 5px; }
         .btn {
             display: inline-flex;
             align-items: center;
             justify-content: center;
+            gap: 8px;
             padding: 10px 20px;
             font-size: 14px;
             font-weight: 600;
-            border-radius: 4px;
-            border: none;
+            border-radius: 8px;
+            border: 1px solid transparent;
             cursor: pointer;
             text-decoration: none;
             transition: all 0.15s ease;
         }
-        .btn-primary { background: var(--primary); color: #fff; }
-        .btn-primary:hover { background: var(--primary-hover); }
-        .btn-secondary { background: #f0f0f1; color: var(--text-dark); border: 1px solid var(--border); }
-        .btn-secondary:hover { background: #e5e5e5; }
+        .btn-primary { background: var(--primary); color: #fff; box-shadow: 0 1px 2px rgba(37, 99, 235, 0.25); }
+        .btn-primary:hover:not(:disabled) { background: var(--primary-hover); }
+        .btn-secondary { background: #fff; color: #334155; border-color: #cbd5e1; }
+        .btn-secondary:hover:not(:disabled) { background: #f8fafc; border-color: #94a3b8; }
         .btn-success { background: var(--success); color: #fff; }
-        .btn-success:hover { background: #007017; }
-        .btn:disabled { opacity: 0.6; cursor: not-allowed; }
-        .action-bar { display: flex; justify-content: space-between; align-items: center; margin-top: 24px; pt-4; }
+        .btn-success:hover:not(:disabled) { background: #15803d; }
+        .btn-danger { background: var(--danger); color: #fff; }
+        .btn-danger:hover:not(:disabled) { background: #b91c1c; }
+        .btn:disabled { opacity: 0.55; cursor: not-allowed; box-shadow: none; }
+        .action-bar { display: flex; justify-content: space-between; align-items: center; margin-top: 26px; padding-top: 18px; border-top: 1px solid var(--border); gap: 12px; }
         .alert {
-            padding: 12px 16px;
-            border-radius: 4px;
+            padding: 13px 16px;
+            border-radius: 8px;
             font-size: 13px;
             margin-bottom: 18px;
-            border-left: 4px solid transparent;
+            border: 1px solid transparent;
+            border-left-width: 4px;
         }
-        .alert-danger { background: #fcf0f1; color: #8a1f11; border-left-color: var(--danger); }
-        .alert-success { background: #f0f9f2; color: #005a10; border-left-color: var(--success); }
-        .alert-warning { background: #fff8e5; color: #7a5d00; border-left-color: var(--warning); }
+        .alert-danger { background: #fef2f2; color: #991b1b; border-color: #fecaca; border-left-color: var(--danger); }
+        .alert-success { background: #f0fdf4; color: #166534; border-color: #bbf7d0; border-left-color: var(--success); }
+        .alert-warning { background: #fffbeb; color: #92400e; border-color: #fde68a; border-left-color: var(--warning); }
         .table-checks { width: 100%; border-collapse: collapse; margin-top: 12px; }
-        .table-checks th, .table-checks td { padding: 10px 12px; text-align: left; border-bottom: 1px solid #f0f0f1; font-size: 13px; }
-        .badge { padding: 3px 8px; border-radius: 12px; font-size: 11px; font-weight: 600; }
-        .badge-pass { background: #e6f7ec; color: var(--success); }
-        .badge-fail { background: #fbeae5; color: var(--danger); }
+        .table-checks th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--border); background: #f8fafc; }
+        .table-checks td { padding: 11px 12px; text-align: left; border-bottom: 1px solid #f1f5f9; font-size: 13px; }
+        .badge { padding: 3px 10px; border-radius: 999px; font-size: 11px; font-weight: 700; display: inline-block; }
+        .badge-pass { background: #dcfce7; color: #15803d; }
+        .badge-warn { background: #fef3c7; color: #b45309; }
+        .badge-fail { background: #fee2e2; color: #b91c1c; }
         .progress-box { margin-top: 20px; }
-        .progress-bar-bg { width: 100%; height: 18px; background: #e0e2e5; border-radius: 9px; overflow: hidden; margin-bottom: 8px; }
-        .progress-bar-fill { height: 100%; width: 0%; background: var(--primary); transition: width 0.3s ease; border-radius: 9px; }
-        .progress-label { display: flex; justify-content: space-between; font-size: 13px; color: var(--text-muted); }
+        .progress-bar-bg { width: 100%; height: 14px; background: #e2e8f0; border-radius: 999px; overflow: hidden; margin-bottom: 8px; }
+        .progress-bar-fill { height: 100%; width: 0%; background: var(--primary); background-image: linear-gradient(45deg, rgba(255,255,255,0.2) 25%, transparent 25%, transparent 50%, rgba(255,255,255,0.2) 50%, rgba(255,255,255,0.2) 75%, transparent 75%, transparent); background-size: 24px 24px; animation: wbm-stripes 1s linear infinite; transition: width 0.3s ease; border-radius: 999px; }
+        @keyframes wbm-stripes { from { background-position: 24px 0; } to { background-position: 0 0; } }
+        .progress-label { display: flex; justify-content: space-between; font-size: 13px; color: var(--text-muted); font-weight: 500; }
         .log-console {
-            background: #1e1e1e;
-            color: #d4d4d4;
-            font-family: monospace;
+            background: #0f172a;
+            color: #e2e8f0;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
             font-size: 12px;
-            padding: 14px;
-            border-radius: 6px;
-            height: 160px;
+            padding: 16px;
+            border-radius: 8px;
+            height: 200px;
             overflow-y: auto;
             margin-top: 16px;
-            line-height: 1.6;
+            line-height: 1.65;
+            border: 1px solid #1e293b;
         }
         .log-line { margin-bottom: 4px; }
-        .log-line.success { color: #89d185; }
-        .log-line.error { color: #f48771; }
-        .footer { text-align: center; font-size: 12px; color: var(--text-muted); padding: 16px; margin-top: auto; }
+        .log-line.success { color: #4ade80; }
+        .log-line.error { color: #f87171; }
+        .spinner-inline {
+            width: 14px; height: 14px;
+            border: 2px solid rgba(255,255,255,0.35);
+            border-top-color: currentColor;
+            border-radius: 50%;
+            display: inline-block;
+            animation: wbm-spin 0.7s linear infinite;
+        }
+        @keyframes wbm-spin { to { transform: rotate(360deg); } }
+        .wbm-modal-backdrop {
+            position: fixed; inset: 0;
+            background: rgba(15, 23, 42, 0.55);
+            backdrop-filter: blur(2px);
+            display: flex; align-items: center; justify-content: center;
+            padding: 16px; z-index: 9999;
+        }
+        .wbm-modal {
+            background: #fff; border-radius: 12px;
+            max-width: 460px; width: 100%;
+            padding: 24px;
+            box-shadow: 0 20px 45px rgba(15, 23, 42, 0.25);
+            border: 1px solid var(--border);
+        }
+        .wbm-modal-title { font-size: 17px; font-weight: 700; margin-bottom: 8px; color: var(--text-dark); }
+        .wbm-modal-body { font-size: 14px; color: #475569; line-height: 1.55; margin-bottom: 20px; }
+        .wbm-modal-actions { display: flex; justify-content: flex-end; gap: 10px; }
+        .footer { text-align: center; font-size: 12px; color: var(--text-muted); padding: 18px; margin-top: auto; }
         .hidden { display: none !important; }
+        @media (max-width: 640px) {
+            .card { padding: 20px; }
+            .header { flex-direction: column; align-items: flex-start; gap: 6px; }
+        }
     </style>
 </head>
 <body>
     <header class="header">
         <div class="header-title">
-            <span>&#128230;</span>
+            <?php if (!empty($this->config['logo_data_uri'])): ?>
+                <img src="<?php echo htmlspecialchars((string) $this->config['logo_data_uri'], ENT_QUOTES, 'UTF-8'); ?>" alt="" style="width:28px;height:28px;border-radius:6px;object-fit:contain;">
+            <?php else: ?>
+                <span>&#128230;</span>
+            <?php endif; ?>
             <span>WP Backup &amp; Migrator</span>
             <span class="header-badge">Standalone Installer v<?php echo $version; ?></span>
         </div>
@@ -2877,7 +2940,7 @@ class WbmStandaloneInstaller
         <!-- STEP 1: SETUP & PACKAGE SELECTION -->
         <section class="card" id="step-1">
             <h2 class="card-title">Setup &amp; Package Selection</h2>
-            <p class="card-desc">Review your detected backup package (.zip) to deploy into this WordPress environment.</p>
+            <p class="card-desc">Review your detected backup package (<code>.wbma</code> or <code>.zip</code>) to deploy into this WordPress environment.</p>
 
             <?php if ($hasToken): ?>
             <div class="form-group">
@@ -2889,8 +2952,8 @@ class WbmStandaloneInstaller
 
             <div class="form-group" id="package-select-group">
                 <label for="package-select" style="display:flex;justify-content:space-between;align-items:center;">
-                    <span>Backup Archive Package (.zip)</span>
-                    <button type="button" class="btn btn-secondary btn-sm" style="padding:2px 8px;font-size:11px;" onclick="WbmApp.loadPackages()">Scan / Refresh</button>
+                    <span>Backup Archive Package (.wbma / .zip)</span>
+                    <button type="button" id="btn-scan-refresh" class="btn btn-secondary btn-sm" style="padding:4px 10px;font-size:12px;" onclick="WbmApp.loadPackages()">Scan / Refresh</button>
                 </label>
                 <select id="package-select">
                     <option value="">Scanning for packages in current directory...</option>
@@ -2900,8 +2963,8 @@ class WbmStandaloneInstaller
 
             <div id="no-package-notice" class="alert alert-warning hidden" style="margin-top:12px;">
                 <strong>No backup archive found!</strong><br>
-                No valid <code>.zip</code> backup packages were found in <code><?php echo htmlspecialchars(WBM_TARGET_DIR); ?></code>.<br>
-                Please upload your backup ZIP package to this directory, then click <strong>Scan / Refresh</strong> above.
+                No valid <code>.wbma</code> or <code>.zip</code> backup packages were found in <code><?php echo htmlspecialchars(WBM_TARGET_DIR); ?></code>.<br>
+                Please upload your backup package to this directory, then click <strong>Scan / Refresh</strong> above.
             </div>
 
             <div id="package-summary-card" class="alert alert-success hidden" style="margin-top:12px;">
@@ -2930,7 +2993,7 @@ class WbmStandaloneInstaller
             </table>
 
             <div class="action-bar">
-                <button class="btn btn-secondary" onclick="WbmApp.goToStep(1)">&larr; Back</button>
+                <button class="btn btn-secondary" id="btn-step-2-back" onclick="WbmApp.goToStep(1)">&larr; Back</button>
                 <button class="btn btn-primary" id="btn-step-2-next">Configure Database &rarr;</button>
             </div>
         </section>
@@ -3021,7 +3084,7 @@ class WbmStandaloneInstaller
             </div>
 
             <div class="action-bar">
-                <button class="btn btn-secondary" onclick="WbmApp.goToStep(2)">&larr; Back</button>
+                <button class="btn btn-secondary" id="btn-step-3-back" onclick="WbmApp.goToStep(2)">&larr; Back</button>
                 <button class="btn btn-primary" id="btn-step-3-next">Start Deployment &rarr;</button>
             </div>
         </section>
@@ -3036,7 +3099,7 @@ class WbmStandaloneInstaller
                     <div class="progress-bar-fill" id="deploy-progress-fill"></div>
                 </div>
                 <div class="progress-label">
-                    <span id="deploy-status-text">Preparing deployment...</span>
+                    <span style="display:inline-flex;align-items:center;gap:8px;"><span class="spinner-inline" id="deploy-spinner" style="border-color:rgba(37,99,235,0.22);border-top-color:var(--primary);"></span><span id="deploy-status-text">Preparing deployment...</span></span>
                     <strong id="deploy-progress-pct">0%</strong>
                 </div>
             </div>
@@ -3065,6 +3128,18 @@ class WbmStandaloneInstaller
         </section>
     </main>
 
+    <!-- Custom Confirmation Modal (replaces native JS confirm/alert) -->
+    <div id="wbm-confirm-modal" class="wbm-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="wbm-confirm-title">
+        <div class="wbm-modal">
+            <h3 class="wbm-modal-title" id="wbm-confirm-title">Confirm Action</h3>
+            <p class="wbm-modal-body" id="wbm-confirm-message"></p>
+            <div class="wbm-modal-actions">
+                <button type="button" class="btn btn-secondary" id="wbm-confirm-cancel">Cancel</button>
+                <button type="button" class="btn btn-danger" id="wbm-confirm-ok">Confirm &amp; Proceed</button>
+            </div>
+        </div>
+    </div>
+
     <footer class="footer">
         WP Backup &amp; Migrator &bull; Standalone Deployment Foundation
     </footer>
@@ -3077,8 +3152,11 @@ class WbmStandaloneInstaller
             hasToken: <?php echo $hasToken ? 'true' : 'false'; ?>,
             authenticated: <?php echo (!$hasToken || !empty($_SESSION['wbm_authenticated'])) ? 'true' : 'false'; ?>,
             packageFile: null,
+            packageValidated: false,
+            envCanDeploy: false,
             dbCreds: {},
             isDeploying: false,
+            stepBusy: { 1: false, 2: false, 3: false, 4: false },
             wpConfigDb: <?php echo json_encode($detectedWpConfig); ?>
         };
 
@@ -3133,8 +3211,88 @@ class WbmStandaloneInstaller
             });
         }
 
+        function setStepBusy(stepNum, busy, labelText) {
+            state.stepBusy[stepNum] = !!busy;
+            if (stepNum === 1) {
+                var btn1 = document.getElementById('btn-step-1-next');
+                var sel = document.getElementById('package-select');
+                var scanBtn = document.getElementById('btn-scan-refresh');
+                if (sel) sel.disabled = !!busy;
+                if (scanBtn) scanBtn.disabled = !!busy;
+                if (btn1) {
+                    if (busy) {
+                        btn1.disabled = true;
+                        btn1.innerHTML = '<span class="spinner-inline"></span> ' + (labelText || 'Processing...');
+                    } else {
+                        btn1.disabled = !state.packageValidated;
+                        btn1.innerHTML = 'Continue to Environment Checks &rarr;';
+                    }
+                }
+            } else if (stepNum === 2) {
+                var btn2 = document.getElementById('btn-step-2-next');
+                var back2 = document.getElementById('btn-step-2-back');
+                if (back2) back2.disabled = !!busy;
+                if (btn2) {
+                    if (busy) {
+                        btn2.disabled = true;
+                        btn2.innerHTML = '<span class="spinner-inline"></span> ' + (labelText || 'Checking environment...');
+                    } else {
+                        btn2.disabled = !state.envCanDeploy;
+                        btn2.innerHTML = 'Configure Database &rarr;';
+                    }
+                }
+            } else if (stepNum === 3) {
+                var btn3 = document.getElementById('btn-step-3-next');
+                var back3 = document.getElementById('btn-step-3-back');
+                var testBtn = document.getElementById('btn-test-db');
+                var autoBtn = document.getElementById('btn-autofill-db');
+                if (back3) back3.disabled = !!busy;
+                if (testBtn) testBtn.disabled = !!busy;
+                if (autoBtn) autoBtn.disabled = !!busy;
+                if (btn3) {
+                    btn3.disabled = !!busy;
+                    btn3.innerHTML = busy
+                        ? '<span class="spinner-inline"></span> ' + (labelText || 'Testing database...')
+                        : 'Start Deployment &rarr;';
+                }
+            }
+        }
+
+        function showConfirmModal(title, message, onConfirm) {
+            var modal = document.getElementById('wbm-confirm-modal');
+            var titleEl = document.getElementById('wbm-confirm-title');
+            var msgEl = document.getElementById('wbm-confirm-message');
+            var btnCancel = document.getElementById('wbm-confirm-cancel');
+            var btnOk = document.getElementById('wbm-confirm-ok');
+            if (!modal || !btnCancel || !btnOk) {
+                onConfirm();
+                return;
+            }
+            titleEl.textContent = title;
+            msgEl.textContent = message;
+            modal.classList.remove('hidden');
+
+            var close = function() {
+                modal.classList.add('hidden');
+                btnCancel.onclick = null;
+                btnOk.onclick = null;
+            };
+            btnCancel.onclick = close;
+            btnOk.onclick = function() {
+                close();
+                onConfirm();
+            };
+        }
+
         window.WbmApp = {
             goToStep: function(num) {
+                if (state.stepBusy[state.step]) {
+                    showAlert('Please wait until the current check finishes before switching steps.', 'warning');
+                    return;
+                }
+                if (state.isDeploying && num !== 5 && num !== 4) {
+                    return;
+                }
                 clearAlert();
                 state.step = num;
                 for (var i = 1; i <= 5; i++) {
@@ -3164,24 +3322,25 @@ class WbmStandaloneInstaller
             },
 
             loadPackages: function() {
+                state.packageValidated = false;
+                setStepBusy(1, true, 'Scanning packages...');
                 return post('discover_packages').then(function(res) {
                     var sel = document.getElementById('package-select');
                     var noPkgCard = document.getElementById('no-package-notice');
-                    var btnNext = document.getElementById('btn-step-1-next');
                     var summaryCard = document.getElementById('package-summary-card');
 
                     sel.innerHTML = '';
                     if (!res.packages || res.packages.length === 0) {
-                        sel.innerHTML = '<option value="">-- No backup ZIP packages found in this directory --</option>';
+                        sel.innerHTML = '<option value="">-- No backup packages found in this directory --</option>';
                         if (noPkgCard) noPkgCard.classList.remove('hidden');
-                        if (btnNext) btnNext.disabled = true;
                         if (summaryCard) summaryCard.classList.add('hidden');
                         state.packageFile = null;
+                        state.packageValidated = false;
+                        setStepBusy(1, false);
                         return;
                     }
 
                     if (noPkgCard) noPkgCard.classList.add('hidden');
-                    if (btnNext) btnNext.disabled = false;
 
                     var defaultIdx = 0;
                     res.packages.forEach(function(pkg, idx) {
@@ -3196,8 +3355,10 @@ class WbmStandaloneInstaller
                     });
                     sel.selectedIndex = defaultIdx;
                     sel.onchange = WbmApp.onPackageSelected;
-                    WbmApp.onPackageSelected();
+                    return WbmApp.onPackageSelected();
                 }).catch(function(err) {
+                    state.packageValidated = false;
+                    setStepBusy(1, false);
                     showAlert('Failed to scan for packages: ' + err.message, 'danger');
                 });
             },
@@ -3206,14 +3367,22 @@ class WbmStandaloneInstaller
                 var sel = document.getElementById('package-select');
                 var val = sel.value;
                 state.packageFile = val;
-                if (!val) return;
-                post('validate_package', { package_file: val }).then(function(res) {
+                state.packageValidated = false;
+                var summaryCard = document.getElementById('package-summary-card');
+                if (summaryCard) summaryCard.classList.add('hidden');
+                if (!val) {
+                    setStepBusy(1, false);
+                    return Promise.resolve();
+                }
+                clearAlert();
+                setStepBusy(1, true, 'Validating package...');
+                return post('validate_package', { package_file: val }).then(function(res) {
                     var card = document.getElementById('package-summary-card');
                     card.classList.remove('hidden');
                     document.getElementById('summary-pkg-name').textContent = 'Package Validated: ' + res.package.file_name;
                     var dbText = res.summary.has_database ? 'Database included' : 'No database';
                     var filesText = res.summary.entries_count + ' files (' + res.package.size_fmt + ')';
-                    document.getElementById('summary-pkg-details').textContent = dbText + ' &bull; ' + filesText;
+                    document.getElementById('summary-pkg-details').textContent = dbText + ' • ' + filesText;
                     var pkgPrefix = (res.manifest && res.manifest.source_site && res.manifest.source_site.table_prefix)
                         || (res.manifest && res.manifest.database && res.manifest.database.table_prefix)
                         || '';
@@ -3231,17 +3400,24 @@ class WbmStandaloneInstaller
                         var guessedDest = window.location.origin + window.location.pathname.replace(/\/[^\/]+$/, '');
                         document.getElementById('mig-dest-url').value = guessedDest;
                     }
+                    state.packageValidated = true;
                 }).catch(function(err) {
+                    state.packageValidated = false;
                     showAlert(err.message, 'danger');
+                }).finally(function() {
+                    setStepBusy(1, false);
                 });
             },
 
             runEnvChecks: function() {
                 var tbody = document.getElementById('env-checks-body');
                 tbody.innerHTML = '<tr><td colspan="4">Testing system environment...</td></tr>';
+                state.envCanDeploy = false;
+                setStepBusy(2, true, 'Checking environment...');
                 post('check_environment').then(function(res) {
                     tbody.innerHTML = '';
-                    var canDeploy = res.can_deploy;
+                    var canDeploy = !!res.can_deploy;
+                    state.envCanDeploy = canDeploy;
                     for (var k in res.checks) {
                         var c = res.checks[k];
                         var tr = document.createElement('tr');
@@ -3251,12 +3427,14 @@ class WbmStandaloneInstaller
                                        '<td><span class="badge ' + (c.pass ? 'badge-pass">PASS' : 'badge-fail">FAIL') + '</span></td>';
                         tbody.appendChild(tr);
                     }
-                    document.getElementById('btn-step-2-next').disabled = !canDeploy;
                     if (!canDeploy) {
                         showAlert('One or more critical environment requirements failed. Please resolve them before proceeding.', 'danger');
                     }
                 }).catch(function(err) {
+                    state.envCanDeploy = false;
                     showAlert('Environment check failed: ' + err.message, 'danger');
+                }).finally(function() {
+                    setStepBusy(2, false);
                 });
             },
 
@@ -3305,7 +3483,8 @@ class WbmStandaloneInstaller
             testDatabase: function() {
                 var status = document.getElementById('db-test-status');
                 status.textContent = 'Testing connection...';
-                status.style.color = '#646970';
+                status.style.color = '#64748b';
+                setStepBusy(3, true, 'Testing database...');
                 var creds = {
                     db_host: document.getElementById('db-host').value.trim(),
                     db_name: document.getElementById('db-name').value.trim(),
@@ -3320,6 +3499,8 @@ class WbmStandaloneInstaller
                 }).catch(function(err) {
                     status.textContent = 'Failed: ' + err.message;
                     status.style.color = 'var(--danger)';
+                }).finally(function() {
+                    setStepBusy(3, false);
                 });
             },
 
@@ -3361,6 +3542,7 @@ class WbmStandaloneInstaller
                         }, 250);
                     }
                 }).catch(function(err) {
+                    state.isDeploying = false;
                     log('Deployment failed: ' + err.message, 'error');
                     showAlert('Deployment encountered an error: ' + err.message, 'danger');
                 });
@@ -3403,6 +3585,10 @@ class WbmStandaloneInstaller
         // Wire up initial event handlers
         document.getElementById('btn-step-1-next').onclick = function() {
             clearAlert();
+            if (state.stepBusy[1]) {
+                showAlert('Please wait until package scanning/validation finishes.', 'warning');
+                return;
+            }
             if (state.hasToken && !state.authenticated) {
                 var tokenInput = document.getElementById('auth-token');
                 var token = tokenInput ? tokenInput.value.trim() : '';
@@ -3410,18 +3596,21 @@ class WbmStandaloneInstaller
                     showAlert('Please enter the installer password to continue.', 'danger');
                     return;
                 }
+                setStepBusy(1, true, 'Authenticating...');
                 WbmApp.authenticate().then(function() {
-                    if (!state.packageFile) {
-                        showAlert('Please select a valid backup package to deploy.', 'danger');
-                        return;
+                    state.authenticated = true;
+                    setStepBusy(1, false);
+                    if (!state.packageFile || !state.packageValidated) {
+                        return WbmApp.loadPackages();
                     }
                     WbmApp.goToStep(2);
                 }).catch(function(err) {
+                    setStepBusy(1, false);
                     showAlert(err.message, 'danger');
                 });
             } else {
-                if (!state.packageFile) {
-                    showAlert('Please select a valid backup package to deploy.', 'danger');
+                if (!state.packageFile || !state.packageValidated) {
+                    showAlert('Please select and validate a backup package before continuing.', 'danger');
                     return;
                 }
                 WbmApp.goToStep(2);
@@ -3429,6 +3618,9 @@ class WbmStandaloneInstaller
         };
 
         document.getElementById('btn-step-2-next').onclick = function() {
+            if (state.stepBusy[2] || !state.envCanDeploy) {
+                return;
+            }
             WbmApp.goToStep(3);
         };
 
@@ -3447,23 +3639,30 @@ class WbmStandaloneInstaller
 
         document.getElementById('btn-step-3-next').onclick = function() {
             clearAlert();
+            if (state.stepBusy[3]) {
+                showAlert('Please wait until the database connection test completes.', 'warning');
+                return;
+            }
             var name = document.getElementById('db-name').value.trim();
             var user = document.getElementById('db-user').value.trim();
             if (!name || !user) {
                 showAlert('Database name and username are required.', 'danger');
                 return;
             }
-            if (!confirm('Warning: This will import the backup database into "' + name + '" and deploy files to the web root. Are you sure you wish to proceed?')) {
-                return;
-            }
-            state.dbCreds = {
-                db_host: document.getElementById('db-host').value.trim(),
-                db_name: name,
-                db_user: user,
-                db_pass: document.getElementById('db-pass').value,
-                db_prefix: document.getElementById('db-prefix').value.trim()
-            };
-            WbmApp.startDeployment();
+            showConfirmModal(
+                'Confirm Database & File Deployment',
+                'This will import the backup database into "' + name + '" and deploy site files to the destination directory. Existing data will be overwritten. Continue?',
+                function() {
+                    state.dbCreds = {
+                        db_host: document.getElementById('db-host').value.trim(),
+                        db_name: name,
+                        db_user: user,
+                        db_pass: document.getElementById('db-pass').value,
+                        db_prefix: document.getElementById('db-prefix').value.trim()
+                    };
+                    WbmApp.startDeployment();
+                }
+            );
         };
 
         // Initial bootstrap: load packages immediately if unauthenticated or authenticated

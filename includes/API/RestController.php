@@ -2701,7 +2701,40 @@ class RestController
         $jobId = \WBM\Jobs\JobManager::createJob($jobName, 'restore', $options, get_current_user_id());
         \WBM\Jobs\BackgroundRunner::dispatch($jobId);
 
+        $monitorToken = bin2hex(random_bytes(16));
+        $storageDir = \WBM\Storage\Schema::ensureStorageDirectory();
+        $locksDir = $storageDir . '/.locks';
+        if (!is_dir($locksDir)) {
+            @wp_mkdir_p($locksDir);
+        }
+        $logFile = class_exists('WBM\\Core\\Logger') ? (string) \WBM\Core\Logger::resolveLogFilePath('restore', $jobId, false) : '';
+        $monitorMeta = [
+            'job_id'     => $jobId,
+            'token_hash' => hash('sha256', $monitorToken),
+            'jobs_table' => \WBM\Storage\Schema::getTableName(\WBM\Storage\Schema::TABLE_JOBS),
+            'log_file'   => $logFile,
+            'site_url'   => site_url(),
+            'login_url'  => wp_login_url(admin_url('admin.php?page=wp-backup-migrator&view=backups')),
+            'admin_url'  => admin_url('admin.php?page=wp-backup-migrator&view=backups'),
+            'created_at' => time(),
+        ];
+        @file_put_contents($locksDir . '/restore_monitor_' . $jobId . '.json', wp_json_encode($monitorMeta), LOCK_EX);
+
         $job = \WBM\Jobs\JobManager::getJob($jobId);
+        if (is_array($job)) {
+            $monitorSrc = WBM_PLUGIN_DIR . 'includes/Restore/restore-monitor.php';
+            $monitorFile = 'wbm_restore_monitor_' . substr($jobId, 0, 8) . '.php';
+            $monitorDest = rtrim(ABSPATH, '/\\') . DIRECTORY_SEPARATOR . $monitorFile;
+            if (file_exists($monitorSrc) && is_writable(rtrim(ABSPATH, '/\\')) && @copy($monitorSrc, $monitorDest)) {
+                $job['monitor_url'] = home_url('/' . $monitorFile)
+                    . '?job_id=' . rawurlencode($jobId)
+                    . '&token=' . rawurlencode($monitorToken);
+            } else {
+                $job['monitor_url'] = plugins_url('includes/Restore/restore-monitor.php', WBM_PLUGIN_FILE)
+                    . '?job_id=' . rawurlencode($jobId)
+                    . '&token=' . rawurlencode($monitorToken);
+            }
+        }
         return new \WP_REST_Response($job, 201);
     }
 

@@ -98,6 +98,11 @@ class InstallerBuilder
 
         $templateContent = file_get_contents($templatePath);
 
+        $logoFile = dirname(__DIR__, 2) . '/assets/images/wbm-icon.png';
+        $logoDataUri = (file_exists($logoFile) && is_readable($logoFile))
+            ? 'data:image/png;base64,' . base64_encode((string) file_get_contents($logoFile))
+            : '';
+
         // Prepare injected configuration array
         $embeddedConfig = [
             'generator_version' => defined('WBM_VERSION') ? WBM_VERSION : '0.1.0',
@@ -106,6 +111,7 @@ class InstallerBuilder
             'package_name'      => $packageName,
             'token_hash'        => $tokenHash,
             'password_hash'     => $passwordHash,
+            'logo_data_uri'     => $logoDataUri,
         ];
 
         $configExport = var_export($embeddedConfig, true);

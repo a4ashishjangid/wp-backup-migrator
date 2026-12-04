@@ -60,6 +60,14 @@ class FileRestorer
         $bytesExtracted = isset($cursor['bytes_extracted']) ? (float) $cursor['bytes_extracted'] : 0.0;
         $extractedList = isset($cursor['extracted_list']) && is_array($cursor['extracted_list']) ? $cursor['extracted_list'] : [];
 
+        $isWbma = \WBM\Archive\WbmArchiveReader::isWbmaFile($zipPath);
+        if ($isWbma && (!is_array($manifest) || empty($manifest['entries']))) {
+            $loadedManifest = \WBM\Archive\WbmArchiveReader::readManifest($zipPath);
+            if (is_array($loadedManifest)) {
+                $manifest = $loadedManifest;
+            }
+        }
+
         $manifestHashes = [];
         $manifestRolling = [];
         if (is_array($manifest) && !empty($manifest['entries']) && is_array($manifest['entries'])) {
@@ -73,7 +81,7 @@ class FileRestorer
             }
         }
 
-        if (\WBM\Archive\WbmArchiveReader::isWbmaFile($zipPath)) {
+        if ($isWbma) {
             $wbmaCursor = $cursor;
             $res = \WBM\Archive\WbmArchiveReader::extractSlice($zipPath, $stagingDir, $wbmaCursor, $budgetSeconds, [
                 'skip_regex'       => '/(?:^|\/)(?:wbm_backup_[a-f0-9_]+\.(?:zip|wbma)|wbm_installer_.*\.php|\.wbm_installer_done\.lock|\.(?:zip|wbma)\.part)$/i',

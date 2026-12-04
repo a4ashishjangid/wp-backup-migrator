@@ -45,7 +45,7 @@ class ScannerState
      *
      * @var int
      */
-    const MAX_QUEUE_CAPACITY = 1000;
+    const MAX_QUEUE_CAPACITY = 25000;
 
     /**
      * Generate a new 128-bit cryptographically secure random scan token.

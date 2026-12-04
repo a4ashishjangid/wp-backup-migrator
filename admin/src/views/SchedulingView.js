@@ -108,12 +108,14 @@ export default function SchedulingView() {
     const nonce = appData.nonce || '';
 
     // Live clock state for Current Time (browser local) & Server Time (WordPress site timezone)
-    const [mountLocalMs] = useState(() => Date.now());
     const [nowMs, setNowMs] = useState(() => Date.now());
     const parsedServerTs = Number(appData.serverTimestamp);
-    const serverOffsetMs = Number.isFinite(parsedServerTs) && parsedServerTs > 0
-        ? (parsedServerTs * 1000) - mountLocalMs
-        : 0;
+    const [serverOffsetMs, setServerOffsetMs] = useState(() => {
+        const pageLoadMs = (typeof window !== 'undefined' && window.__wbmPageLoadLocalMs) ? window.__wbmPageLoadLocalMs : Date.now();
+        return Number.isFinite(parsedServerTs) && parsedServerTs > 0
+            ? (parsedServerTs * 1000) - pageLoadMs
+            : 0;
+    });
     const parsedSiteOffset = Number(appData.siteOffsetSeconds);
     const siteOffsetSeconds = Number.isFinite(parsedSiteOffset) ? parsedSiteOffset : 0;
     const siteTimezoneLabel = appData.siteTimezone || 'UTC';
@@ -149,6 +151,13 @@ export default function SchedulingView() {
             });
             if (!res.ok) {
                 throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+            }
+            const serverDateHdr = res.headers.get('Date');
+            if (serverDateHdr) {
+                const parsedHdrMs = Date.parse(serverDateHdr);
+                if (Number.isFinite(parsedHdrMs)) {
+                    setServerOffsetMs(parsedHdrMs - Date.now());
+                }
             }
             const data = await res.json();
             setSchedules(Array.isArray(data) ? data : []);

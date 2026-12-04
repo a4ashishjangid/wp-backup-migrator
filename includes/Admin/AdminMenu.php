@@ -33,20 +33,34 @@ class AdminMenu
      */
     public static function register()
     {
+        $iconUrl = defined('WBM_PLUGIN_URL') ? WBM_PLUGIN_URL . 'assets/images/wbm-icon.png' : 'dashicons-database-export';
+
         self::$hookSuffix = add_menu_page(
             __('WP Backup & Migrator', 'wp-backup-migrator'),
             __('Backup & Migrator', 'wp-backup-migrator'),
             self::REQUIRED_CAPABILITY,
             self::MENU_SLUG,
             [self::class, 'renderPage'],
-            'dashicons-database-export',
+            $iconUrl,
             80
         );
+
+        add_action('admin_head', [self::class, 'renderMenuIconStyles']);
 
         if (self::$hookSuffix) {
             add_action('admin_enqueue_scripts', [self::class, 'enqueueAssets']);
             add_action('load-' . self::$hookSuffix, [self::class, 'registerNoticeSuppression']);
         }
+    }
+
+    /**
+     * Keep custom PNG menu icon crisp and aligned in the WordPress admin sidebar.
+     *
+     * @return void
+     */
+    public static function renderMenuIconStyles()
+    {
+        echo '<style>#adminmenu .toplevel_page_' . esc_attr(self::MENU_SLUG) . ' .wp-menu-image img{width:20px;height:20px;padding:7px 0;opacity:1;object-fit:contain;}</style>';
     }
 
     /**
@@ -142,6 +156,8 @@ class AdminMenu
             'restUrl'           => esc_url_raw(rest_url('wp-backup-migrator/v1/')),
             'nonce'             => wp_create_nonce('wp_rest'),
             'version'           => WBM_VERSION,
+            'logoUrl'           => defined('WBM_PLUGIN_URL') ? WBM_PLUGIN_URL . 'assets/images/wbm-logo.png' : '',
+            'watermarkUrl'      => defined('WBM_PLUGIN_URL') ? WBM_PLUGIN_URL . 'assets/images/wbm-watermark.png' : '',
             'cleanupNotice'     => $cleanupNotice,
             'serverTimestamp'   => time(),
             'siteTimezone'      => $siteTzLabel ?: 'UTC',
@@ -283,6 +299,7 @@ class AdminMenu
 
                 $isMigrationArtifact = (
                     preg_match('/^wbm_installer_.*\.php$/', $entry) ||
+                    preg_match('/^wbm_restore_monitor_.*\.php$/', $entry) ||
                     preg_match('/^wbm_backup_.*\.(?:zip|wbma)(?:\.part)?$/', $entry) ||
                     in_array($entry, ['.wbm_installer_done.lock', '.wbm_installer.lock', '.wbm_cleanup_pending'], true)
                 );
@@ -358,6 +375,7 @@ class AdminMenu
                     }
                     $isArtifact = (
                         preg_match('/^wbm_installer_.*\.php$/', $entry) ||
+                        preg_match('/^wbm_restore_monitor_.*\.php$/', $entry) ||
                         preg_match('/^wbm_backup_.*\.(?:zip|wbma)(?:\.part)?$/', $entry) ||
                         in_array($entry, ['.wbm_installer_done.lock', '.wbm_installer.lock', '.wbm_cleanup_pending'], true)
                     );

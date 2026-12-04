@@ -129,7 +129,10 @@ export default function App() {
                         activeJob={activeJob}
                     />
 
-                    <main className="wbm-main-content">
+                    <main
+                        className="wbm-main-content"
+                        style={(appData.watermarkUrl || appData.logoUrl) ? { '--wbm-watermark-url': `url("${appData.watermarkUrl || appData.logoUrl}")` } : undefined}
+                    >
                         {orphanSummary && orphanSummary.count > 0 && activeTab !== 'backups' && (
                             <div style={{ marginBottom: '16px' }}>
                                 <Notice status="warning" isDismissible={false}>

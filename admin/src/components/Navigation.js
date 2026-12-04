@@ -30,6 +30,8 @@ export default function Navigation({ activeTab, onSelectTab, version, collapsed,
         }
     };
 
+    const logoUrl = (typeof window !== 'undefined' && window.wbmData && window.wbmData.logoUrl) ? window.wbmData.logoUrl : '';
+
     return (
         <aside
             className={`wbm-sidebar ${collapsed ? 'is-collapsed' : ''} ${mobileOpen ? 'is-mobile-open' : ''}`}
@@ -38,7 +40,11 @@ export default function Navigation({ activeTab, onSelectTab, version, collapsed,
             <div className="wbm-sidebar-brand" style={{ justifyContent: 'space-between' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
                     <span className="wbm-brand-logo" aria-hidden="true">
-                        <span className="dashicons dashicons-database-export" />
+                        {logoUrl ? (
+                            <img src={logoUrl} alt="" style={{ width: '36px', height: '36px', objectFit: 'contain', display: 'block' }} />
+                        ) : (
+                            <span className="dashicons dashicons-database-export" />
+                        )}
                     </span>
                     <div className="wbm-brand-text">
                         <span className="wbm-brand-name">{__('WP Backup & Migrator', 'wp-backup-migrator')}</span>

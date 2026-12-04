@@ -362,6 +362,7 @@ class ArchiveEngine
                                     continue;
                                 }
                                 $idxBuf .= "F\t" . $zipEntryName . "\n";
+                                $state['scan_indexed_files'] = isset($state['scan_indexed_files']) ? ((int) $state['scan_indexed_files'] + 1) : 1;
                             }
                         }
 

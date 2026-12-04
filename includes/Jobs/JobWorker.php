@@ -524,6 +524,12 @@ class JobWorker
         $arcState = $stageState['archive'];
         $counters['files_processed'] = (int) $arcState['processed_files'];
         $counters['bytes_processed'] = (float) $arcState['processed_bytes'];
+        if (!empty($arcState['scan_indexed_files']) && (int) $arcState['scan_indexed_files'] > (int) ($counters['files_total'] ?? 0)) {
+            $counters['files_total'] = (int) $arcState['scan_indexed_files'];
+        }
+        if ($counters['files_processed'] > (int) ($counters['files_total'] ?? 0)) {
+            $counters['files_total'] = $counters['files_processed'];
+        }
 
         if (!empty($arcState['warnings'])) {
             $warnings = array_merge($warnings, $arcState['warnings']);

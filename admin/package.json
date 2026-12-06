@@ -1,0 +1,14 @@
+{
+  "name": "wp-backup-migrator-admin",
+  "version": "0.0.1",
+  "private": true,
+  "author": "Aashish Kumar Jangid",
+  "description": "React admin application for WP Backup & Migrator",
+  "scripts": {
+    "build": "wp-scripts build",
+    "start": "wp-scripts start"
+  },
+  "devDependencies": {
+    "@wordpress/scripts": "^30.0.0"
+  }
+}

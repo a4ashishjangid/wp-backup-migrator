@@ -531,9 +531,14 @@ class GitHubUpdater
 
             if (is_wp_error($response)) {
                 @unlink($tmpFile);
+                $detail = $this->describeTransportError($response);
+                if (class_exists('WBM\\Core\\Logger')) {
+                    Logger::error('GitHub update download failed (hop ' . $hop . '): ' . $detail);
+                }
                 return new WP_Error(
                     'wbm_download_failed',
                     __('Failed to download the plugin update package from GitHub.', 'wp-backup-migrator')
+                        . ' (' . $detail . ')'
                 );
             }
 
@@ -858,6 +863,23 @@ class GitHubUpdater
         $packageStr = (string) $package;
         $expectedPrefix = 'https://github.com/' . self::GITHUB_REPO . '/releases/download/';
         return strncmp($packageStr, $expectedPrefix, strlen($expectedPrefix)) === 0;
+    }
+
+    /**
+     * Describe an HTTP transport error for logs and the update failure message.
+     *
+     * Query strings are removed (release asset URLs carry signed tokens) and the text is length-limited.
+     *
+     * @param WP_Error $error Transport error.
+     * @return string
+     */
+    private function describeTransportError(WP_Error $error): string
+    {
+        $text = $error->get_error_code() . ': ' . $error->get_error_message();
+        $text = (string) preg_replace('/\?[^\s)"\']*/', '', $text);
+        $text = trim((string) preg_replace('/\s+/', ' ', $text));
+
+        return substr($text, 0, 200);
     }
 
     /**

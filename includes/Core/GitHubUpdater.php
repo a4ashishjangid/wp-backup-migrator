@@ -509,8 +509,11 @@ class GitHubUpdater
         $tmpFile = '';
 
         for ($hop = 0; $hop <= self::MAX_REDIRECTS; $hop++) {
+            // Name the temp file after the original asset URL, never a redirect target: signed CDN URLs are
+            // hundreds of characters long, and WordPress unpacks into a folder named after this file, which
+            // pushes extracted paths past the Windows MAX_PATH limit (260 characters).
             $tmpFile = function_exists('wp_tempnam')
-                ? wp_tempnam($currentUrl)
+                ? wp_tempnam($packageUrl)
                 : (string) tempnam(sys_get_temp_dir(), 'wbm_upd_');
 
             if ($tmpFile === '') {

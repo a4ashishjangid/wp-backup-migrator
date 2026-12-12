@@ -75,6 +75,11 @@ class Plugin
             add_action('admin_init', ['WBM\\Admin\\AdminMenu', 'handlePostMigrationCleanup']);
             add_action('admin_notices', ['WBM\\Admin\\AdminMenu', 'renderOrphanFilesAdminNotice']);
         }
+
+        // GitHub Releases native automatic updater (v0.0.2 Phase 6).
+        if (class_exists('WBM\\Core\\GitHubUpdater')) {
+            (new GitHubUpdater())->init();
+        }
     }
 
     /**

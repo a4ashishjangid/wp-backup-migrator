@@ -164,6 +164,21 @@ class DatabaseExporter
                     isset($state['last_pk']) ? $state['last_pk'] : null
                 );
 
+                if (!empty($chunkResult['pagination_warning'])) {
+                    if (!isset($state['warnings']) || !is_array($state['warnings'])) {
+                        $state['warnings'] = [];
+                    }
+                    if (!in_array($chunkResult['pagination_warning'], $state['warnings'], true)) {
+                        $state['warnings'][] = $chunkResult['pagination_warning'];
+                    }
+                }
+
+                if (isset($chunkResult['success']) && $chunkResult['success'] === false) {
+                    $state['status'] = 'failed';
+                    $state['error'] = $chunkResult['error'] ?? 'Database export chunk failed.';
+                    return $state;
+                }
+
                 $rowsWritten = $chunkResult['rows_exported'];
                 $hasMore = $chunkResult['has_more'];
                 $state['last_pk'] = $chunkResult['last_pk'];

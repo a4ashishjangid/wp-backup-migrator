@@ -346,10 +346,158 @@ class JobManager
                 'error_message' => __('Job timed out due to worker inactivity (>6 minutes).', 'wp-backup-migrator'),
                 'completed_at'  => gmdate('Y-m-d H:i:s'),
             ]);
+            if (function_exists('wp_clear_scheduled_hook')) {
+                wp_clear_scheduled_hook(BackgroundRunner::CRON_WORKER_HOOK, [$jobId]);
+            }
             Logger::error("Job {$jobId} marked failed due to heartbeat timeout (>6m inactivity).", $jobId);
         }
 
         return count($staleJobs);
+    }
+
+    /**
+     * Atomically claim or renew a worker lease inside stage_state.
+     *
+     * Fails safely if another active worker holds an unexpired lease.
+     *
+     * @param string $jobId
+     * @param string $leaseToken
+     * @param int    $ttlSeconds
+     * @return bool
+     */
+    public static function claimWorkerLease($jobId, $leaseToken, $ttlSeconds = 120)
+    {
+        global $wpdb;
+
+        if (!$wpdb || !method_exists($wpdb, 'query')) {
+            return false;
+        }
+
+        $job = self::getRawJob($jobId);
+        if (!$job || in_array($job['status'], ['completed', 'failed', 'cancelled'], true)) {
+            return false;
+        }
+
+        $rawStageState = (string) ($job['stage_state'] ?? '');
+        $stageState = $rawStageState !== '' ? json_decode($rawStageState, true) : [];
+        if ($rawStageState !== '' && (json_last_error() !== JSON_ERROR_NONE || !is_array($stageState))) {
+            return false;
+        }
+
+        $now = time();
+        $existingLease = (string) ($stageState['worker_lease'] ?? '');
+        $existingExp = (int) ($stageState['worker_lease_expires_at'] ?? 0);
+        if ($existingLease !== '' && $existingLease !== $leaseToken && $existingExp > $now) {
+            return false;
+        }
+
+        $stageState['worker_lease'] = (string) $leaseToken;
+        $stageState['worker_lease_expires_at'] = $now + max(10, (int) $ttlSeconds);
+        $newJson = wp_json_encode($stageState);
+
+        $tableJobs = Schema::getTableName(Schema::TABLE_JOBS);
+        $suppress = $wpdb->suppress_errors(true);
+        if ($rawStageState === '') {
+            $res = $wpdb->query($wpdb->prepare(
+                "UPDATE {$tableJobs} SET stage_state = %s, updated_at = %s WHERE job_id = %s AND (stage_state IS NULL OR stage_state = '')",
+                $newJson,
+                gmdate('Y-m-d H:i:s'),
+                $jobId
+            ));
+        } else {
+            $res = $wpdb->query($wpdb->prepare(
+                "UPDATE {$tableJobs} SET stage_state = %s, updated_at = %s WHERE job_id = %s AND stage_state = %s",
+                $newJson,
+                gmdate('Y-m-d H:i:s'),
+                $jobId,
+                $rawStageState
+            ));
+        }
+        $wpdb->suppress_errors($suppress);
+
+        return ($res !== false && (int) $wpdb->rows_affected === 1);
+    }
+
+    /**
+     * Persist job updates only if the caller's leaseToken still owns the job in MySQL.
+     *
+     * Enforces fencing atomically at the SQL persistence boundary.
+     *
+     * @param string $jobId
+     * @param string $leaseToken
+     * @param array  $data
+     * @return bool
+     */
+    public static function updateJobWithLease($jobId, $leaseToken, array $data)
+    {
+        global $wpdb;
+
+        if (!$wpdb || !method_exists($wpdb, 'query') || $leaseToken === '') {
+            return false;
+        }
+
+        $job = self::getRawJob($jobId);
+        if (!$job) {
+            return false;
+        }
+
+        $rawStageState = (string) ($job['stage_state'] ?? '');
+        if ($rawStageState === '') {
+            return false;
+        }
+
+        $curState = json_decode($rawStageState, true);
+        if (json_last_error() !== JSON_ERROR_NONE || !is_array($curState)) {
+            return false;
+        }
+
+        if (($curState['worker_lease'] ?? '') !== (string) $leaseToken) {
+            return false;
+        }
+
+        $tableJobs = Schema::getTableName(Schema::TABLE_JOBS);
+        $data['updated_at'] = gmdate('Y-m-d H:i:s');
+
+        $sets = [];
+        $params = [];
+        foreach ($data as $key => $val) {
+            if (!preg_match('/^[a-zA-Z0-9_]+$/', $key)) {
+                continue;
+            }
+            if (is_array($val)) {
+                $val = wp_json_encode($val);
+            }
+            if ($val === null) {
+                $sets[] = "`{$key}` = NULL";
+            } else {
+                $sets[] = "`{$key}` = %s";
+                $params[] = (string) $val;
+            }
+        }
+
+        if (empty($sets)) {
+            return false;
+        }
+
+        $params[] = (string) $jobId;
+        $params[] = $rawStageState;
+
+        $sql = "UPDATE {$tableJobs} SET " . implode(', ', $sets) . " WHERE job_id = %s AND stage_state = %s";
+        $suppress = $wpdb->suppress_errors(true);
+        $res = $wpdb->query($wpdb->prepare($sql, $params));
+        $wpdb->suppress_errors($suppress);
+
+        if ($res === false) {
+            return false;
+        }
+        if ((int) $wpdb->rows_affected === 1) {
+            return true;
+        }
+
+        // rows_affected === 0 can occur on a legitimate no-op update within the same second.
+        // Confirm the exact stage_state (and thus lease ownership) is unchanged before returning true.
+        $after = self::getRawJob($jobId);
+        return ($after && (string) ($after['stage_state'] ?? '') === $rawStageState);
     }
 
     /**

@@ -20,12 +20,14 @@ class RestorePreflight
     /**
      * Validate a package for restoration.
      *
-     * @param string $packageId Package identifier (32-char hex).
-     * @param string $mode       Requested restore mode ('full', 'files', 'database').
+     * @param string      $packageId       Package identifier (32-char hex).
+     * @param string      $mode            Requested restore mode ('full', 'files', 'database').
+     * @param string|null $destinationRoot Target destination directory for files.
      * @return array Preflight validation result.
      */
-    public static function validatePackage($packageId, $mode = 'full')
+    public static function validatePackage($packageId, $mode = 'full', $destinationRoot = null)
     {
+        $destinationRoot = ($destinationRoot !== null && $destinationRoot !== '') ? $destinationRoot : ABSPATH;
         $errors = [];
         $warnings = [];
 
@@ -242,12 +244,43 @@ class RestorePreflight
             }
         }
 
-        // 7. Verify disk space if possible
+        // 7. Verify destination writability and disk space before destructive operations
+        if (in_array($mode, ['full', 'files'], true)) {
+            $checkDir = $destinationRoot;
+            while (!file_exists($checkDir)) {
+                $parent = dirname($checkDir);
+                if ($parent === $checkDir) {
+                    break;
+                }
+                $checkDir = $parent;
+            }
+            if (!is_dir($checkDir) || !is_writable($checkDir)) {
+                $errors[] = sprintf('Destination directory is not writable: %s', $destinationRoot);
+            }
+        }
+
         $freeSpace = null;
-        if (function_exists('disk_free_space')) {
-            $free = @disk_free_space(ABSPATH);
-            if ($free !== false) {
-                $freeSpace = (int) $free;
+        $diskTarget = $destinationRoot;
+        while (!file_exists($diskTarget)) {
+            $parent = dirname($diskTarget);
+            if ($parent === $diskTarget) {
+                break;
+            }
+            $diskTarget = $parent;
+        }
+        $free = function_exists('disk_free_space') ? @disk_free_space($diskTarget) : false;
+        if (function_exists('apply_filters')) {
+            $free = apply_filters('wbm_restore_preflight_free_space', $free, $destinationRoot);
+        }
+        if ($free !== false && $free !== null) {
+            $freeSpace = (int) $free;
+            if ($uncompressedBytes > 0 && $freeSpace < $uncompressedBytes) {
+                $errors[] = sprintf(
+                    'Insufficient disk space (%s available, %s required for extraction).',
+                    size_format($freeSpace),
+                    size_format($uncompressedBytes)
+                );
+            } else {
                 // Check if uncompressed bytes exceeds free space (with 50MB safety margin)
                 $requiredSpace = $uncompressedBytes + (50 * 1024 * 1024);
                 if ($freeSpace < $requiredSpace) {

@@ -193,8 +193,13 @@ class FileRestorer
                 // Extract file content via stream
                 $stream = $zip->getStream($entryName);
                 if (!$stream) {
-                    Logger::warning("Could not open stream for archive entry `{$entryName}`.", $jobId, 'file_extraction');
-                    continue;
+                    Logger::error("Could not open stream for archive entry `{$entryName}`.", $jobId, 'file_extraction');
+                    return [
+                        'success' => false,
+                        'done'    => false,
+                        'error'   => "Could not open stream for archive entry `{$entryName}`.",
+                        'cursor'  => $cursor,
+                    ];
                 }
 
                 $outFp = @fopen($targetStagingPath, 'wb');
@@ -214,19 +219,38 @@ class FileRestorer
 
                 $chunkSize = 1048576; // 1MB chunks
                 $copiedBytes = 0;
+                $writeError = false;
                 while (!feof($stream)) {
                     $buf = fread($stream, $chunkSize);
-                    if ($buf === false || $buf === '') {
+                    if ($buf === false) {
+                        $writeError = true;
                         break;
                     }
-                    $written = fwrite($outFp, $buf);
-                    if ($written === false) {
+                    if ($buf === '') {
+                        break;
+                    }
+                    $expectedLen = strlen($buf);
+                    $written = @fwrite($outFp, $buf);
+                    if ($written === false || $written < $expectedLen) {
+                        $writeError = true;
                         break;
                     }
                     $copiedBytes += $written;
                 }
                 fclose($stream);
                 fclose($outFp);
+
+                $actualDiskSize = @filesize($targetStagingPath);
+                if ($writeError || $actualDiskSize === false || (int) $actualDiskSize !== $copiedBytes) {
+                    @unlink($targetStagingPath);
+                    Logger::error("Write verification failed while extracting `{$entryName}`.", $jobId, 'file_extraction');
+                    return [
+                        'success' => false,
+                        'done'    => false,
+                        'error'   => "Failed to write complete staged file for `{$entryName}`.",
+                        'cursor'  => $cursor,
+                    ];
+                }
 
                 // Verify file integrity against manifest if manifest entries are provided
                 if (!empty($manifestHashes)) {
@@ -403,17 +427,22 @@ class FileRestorer
             }
 
             if (!file_exists($sourcePath)) {
+                $errors[] = "Staged source file missing for `{$cleanRel}`";
                 continue;
             }
 
             $targetDir = dirname($targetPath);
-            if (!file_exists($targetDir)) {
-                @wp_mkdir_p($targetDir);
+            if (!file_exists($targetDir) && !@wp_mkdir_p($targetDir)) {
+                if (count($errors) < 10) {
+                    $errors[] = "Failed to create destination directory for `{$cleanRel}`";
+                }
+                continue;
             }
 
-            if (!@copy($sourcePath, $targetPath)) {
+            $promoError = null;
+            if (!self::promoteStagedFile($sourcePath, $targetPath, $promoError)) {
                 if (count($errors) < 10) {
-                    $errors[] = "Failed to copy file to `{$cleanRel}`";
+                    $errors[] = $promoError ?: "Failed to safely promote file `{$cleanRel}`";
                 }
             } else {
                 $syncedCount++;
@@ -428,22 +457,24 @@ class FileRestorer
             'progress_pct' => 100.0,
         ];
 
-        if (!empty($errors) && $syncedCount === 0) {
+        if (!empty($errors)) {
             return [
-                'success'      => false,
-                'done'         => true,
-                'synced_count' => 0,
-                'error'        => implode('; ', array_slice($errors, 0, 3)),
-                'cursor'       => $cursor,
+                'success'       => false,
+                'done'          => true,
+                'synced_count'  => $syncedCount,
+                'partial_files' => ($syncedCount > 0),
+                'error'         => implode('; ', array_slice($errors, 0, 3)),
+                'cursor'        => $cursor,
             ];
         }
 
         return [
-            'success'      => true,
-            'done'         => true,
-            'synced_count' => $syncedCount,
-            'error'        => null,
-            'cursor'       => $cursor,
+            'success'       => true,
+            'done'          => true,
+            'synced_count'  => $syncedCount,
+            'partial_files' => false,
+            'error'         => null,
+            'cursor'        => $cursor,
         ];
     }
 
@@ -565,5 +596,151 @@ class FileRestorer
         }
 
         return @rmdir($dir);
+    }
+
+    /**
+     * Safely promote a single staged file into its destination path.
+     *
+     * Copies to a temporary file on the destination filesystem, validates byte
+     * size and SHA-256 checksum, and only then replaces any existing file.
+     *
+     * @param string        $sourcePath
+     * @param string        $targetPath
+     * @param string|null   $error
+     * @param callable|null $copyOverride Optional test hook for temp-copy fault injection.
+     * @return bool
+     */
+    private static function promoteStagedFile($sourcePath, $targetPath, &$error = null, $copyOverride = null)
+    {
+        $error = null;
+        $expectedSize = @filesize($sourcePath);
+        $expectedHash = @hash_file('sha256', $sourcePath);
+        if ($expectedSize === false || $expectedHash === false) {
+            $error = 'Failed to read staged source metadata for `' . basename($targetPath) . '`';
+            return false;
+        }
+
+        $tmpTarget = $targetPath . '.wbm_tmp_' . bin2hex(random_bytes(4));
+        $actualHash = null;
+
+        if ($copyOverride !== null) {
+            $copiedOk = (bool) call_user_func($copyOverride, $sourcePath, $tmpTarget);
+            $actualHash = ($copiedOk && file_exists($tmpTarget)) ? @hash_file('sha256', $tmpTarget) : false;
+        } else {
+            $copiedOk = self::streamCopyAndHash($sourcePath, $tmpTarget, $actualHash);
+        }
+
+        if (!$copiedOk || !file_exists($tmpTarget)) {
+            @unlink($tmpTarget);
+            $error = 'Temporary copy failed for `' . basename($targetPath) . '`';
+            return false;
+        }
+
+        $actualSize = @filesize($tmpTarget);
+        if (
+            $actualSize === false
+            || (int) $actualSize !== (int) $expectedSize
+            || !is_string($actualHash)
+            || !hash_equals($expectedHash, $actualHash)
+        ) {
+            @unlink($tmpTarget);
+            $error = 'Temporary file size or SHA-256 verification failed for `' . basename($targetPath) . '`';
+            return false;
+        }
+
+        if (!file_exists($targetPath)) {
+            if (!@rename($tmpTarget, $targetPath)) {
+                @unlink($tmpTarget);
+                $error = 'Failed to place promoted file `' . basename($targetPath) . '`';
+                return false;
+            }
+            return true;
+        }
+
+        if (is_dir($targetPath)) {
+            @unlink($tmpTarget);
+            $error = 'Destination path is an existing directory for `' . basename($targetPath) . '`';
+            return false;
+        }
+
+        // Try direct rename first (atomic on POSIX and writable Windows targets).
+        if (@rename($tmpTarget, $targetPath)) {
+            return true;
+        }
+
+        // Fallback for Windows/WAMP when rename over an existing file fails:
+        // move live file to backup first without deleting it, then promote temp.
+        $backupPath = $targetPath . '.wbm_bak_' . bin2hex(random_bytes(4));
+        if (!@rename($targetPath, $backupPath)) {
+            @unlink($tmpTarget);
+            $error = 'Failed to replace existing destination file `' . basename($targetPath) . '`';
+            return false;
+        }
+
+        if (!@rename($tmpTarget, $targetPath)) {
+            @rename($backupPath, $targetPath);
+            @unlink($tmpTarget);
+            $error = 'Failed to promote temporary file over `' . basename($targetPath) . '`';
+            return false;
+        }
+
+        @unlink($backupPath);
+        return true;
+    }
+
+    /**
+     * Stream-copy a file in bounded chunks, detecting short writes and computing SHA-256.
+     *
+     * @param string      $src
+     * @param string      $dst
+     * @param string|null $outHash
+     * @return bool
+     */
+    private static function streamCopyAndHash($src, $dst, &$outHash = null)
+    {
+        $outHash = null;
+        $inFp = @fopen($src, 'rb');
+        if (!$inFp) {
+            return false;
+        }
+
+        $outFp = @fopen($dst, 'wb');
+        if (!$outFp) {
+            fclose($inFp);
+            return false;
+        }
+
+        $hashCtx = hash_init('sha256');
+        $ok = true;
+
+        while (!feof($inFp)) {
+            $chunk = @fread($inFp, 65536);
+            if ($chunk === false) {
+                $ok = false;
+                break;
+            }
+            if ($chunk !== '') {
+                $len = strlen($chunk);
+                $written = @fwrite($outFp, $chunk);
+                if ($written === false || $written !== $len) {
+                    $ok = false;
+                    break;
+                }
+                hash_update($hashCtx, $chunk);
+            }
+        }
+
+        if ($ok && !@fflush($outFp)) {
+            $ok = false;
+        }
+
+        fclose($outFp);
+        fclose($inFp);
+
+        if ($ok) {
+            $outHash = hash_final($hashCtx);
+        }
+
+        return $ok;
     }
 }

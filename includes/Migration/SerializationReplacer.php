@@ -227,25 +227,19 @@ class SerializationReplacer
 
             // Check if serialized data
             if (self::isSerialized($data)) {
-                // If it contains an undefined object class, use byte token replacer directly
-                // to avoid PHP 8.2+ dynamic property creation fatal error on __PHP_Incomplete_Class
-                if (preg_match('/^O:\d+:"([^"]+)":/', $data, $m)) {
-                    $cls = $m[1];
-                    if (!class_exists($cls)) {
-                        return self::replaceSerializedTokens($data, $pairs);
-                    }
-                }
-
-                $unserialized = @unserialize($data);
+                // Unserialize safely: allow only stdClass to prevent arbitrary object instantiation gadgets.
+                // Custom classes become __PHP_Incomplete_Class and are handled via replaceSerializedTokens().
+                $unserialized = @unserialize($data, ['allowed_classes' => [\stdClass::class]]);
                 if ($unserialized !== false || $data === 'b:0;') {
                     if (!self::containsIncompleteClass($unserialized)) {
                         $replacedUnserialized = self::replace($unserialized, $pairs);
                         return serialize($replacedUnserialized);
                     }
+                    return self::replaceSerializedTokens($data, $pairs);
                 }
 
-                // Fallback to byte-accurate token replacer if unserialize failed or returned incomplete class
-                return self::replaceSerializedTokens($data, $pairs);
+                // Malformed serialized input: fail safely by returning original value unchanged.
+                return $data;
             }
 
             // Check if JSON structure
@@ -315,7 +309,9 @@ class SerializationReplacer
             $afterStr  = substr($data, $strStart + $strLen, 2);
 
             if ($afterStr === '";') {
-                $replaced = str_replace(array_keys($pairs), array_values($pairs), $extracted);
+                $replaced = self::isSerialized($extracted)
+                    ? (string) self::replace($extracted, $pairs)
+                    : str_replace(array_keys($pairs), array_values($pairs), $extracted);
                 $newLen   = strlen($replaced);
                 $result  .= 's:' . $newLen . ':"' . $replaced . '";';
                 $offset   = $strStart + $strLen + 2;

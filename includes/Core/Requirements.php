@@ -144,8 +144,12 @@ class Requirements
         $zlib_ok = self::isExtensionLoaded('zlib');
         $curl_ok = self::isExtensionLoaded('curl');
 
-        // Database version.
+        // Database version & engine.
         $db_version = $wpdb->get_var('SELECT VERSION()');
+        $db_comment = $db_version ? (string) $wpdb->get_var('SELECT @@version_comment') : '';
+        $db_engine = $db_version
+            ? ((stripos((string) $db_version, 'mariadb') !== false || stripos($db_comment, 'mariadb') !== false) ? 'MariaDB' : 'MySQL')
+            : '';
 
         return [
             'status' => ($php_ok && $wp_ok && $mysqli_ok && $json_ok) ? 'ok' : 'error',
@@ -165,7 +169,7 @@ class Requirements
                 ],
                 'db_version' => [
                     'label' => 'Database Version',
-                    'value' => $db_version ? $db_version : 'Unknown',
+                    'value' => $db_version ? ($db_engine . ' ' . $db_version) : 'Unknown',
                     'required' => '5.7+ / 10.3+',
                     'status' => 'info',
                 ],

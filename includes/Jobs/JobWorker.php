@@ -25,6 +25,9 @@ defined('ABSPATH') || exit;
  */
 class JobWorker
 {
+    const MAX_TRANSIENT_RETRIES = 3;
+    const MAX_NOOP_SLICES       = 10;
+
     /**
      * Execute a single bounded execution slice for the specified job.
      *
@@ -45,6 +48,15 @@ class JobWorker
             $raw = JobManager::getRawJob($jobId);
             return $raw ? JobManager::formatJobResponse($raw) : ['error' => 'locked'];
         }
+
+        $sliceActive = true;
+        $leaseToken = bin2hex(random_bytes(8));
+        register_shutdown_function(static function () use ($jobId, $leaseToken, $lock, &$sliceActive) {
+            if (!$sliceActive) {
+                return;
+            }
+            self::handleFatalShutdown($jobId, $leaseToken, $lock, error_get_last());
+        });
 
         try {
             $job = JobManager::getRawJob($jobId);
@@ -86,13 +98,45 @@ class JobWorker
                 return \WBM\Restore\RestoreEngine::executeSlice($job, $budgetSeconds);
             }
 
-            $options = !empty($job['options']) ? json_decode($job['options'], true) : [];
-            $counters = !empty($job['progress_counters']) ? json_decode($job['progress_counters'], true) : [];
-            $stageState = !empty($job['stage_state']) ? json_decode($job['stage_state'], true) : [];
-            $warnings = !empty($job['warnings']) ? json_decode($job['warnings'], true) : [];
+            $options = self::decodeJsonField($job['options'] ?? '', true, $optOk);
+            $counters = self::decodeJsonField($job['progress_counters'] ?? '', true, $cntOk);
+            $stageState = self::decodeJsonField($job['stage_state'] ?? '', true, $stOk);
+            $warnings = self::decodeJsonField($job['warnings'] ?? '', true, $warnOk);
+
+            if (!$optOk || !$cntOk || !$stOk || !$warnOk) {
+                $errMsg = __('Corrupted or invalid persisted job state prevented safe resume.', 'wp-backup-migrator');
+                Logger::error($errMsg, $jobId, $job['stage'] ?? null);
+                JobManager::updateJob($jobId, [
+                    'status'        => 'failed',
+                    'error_code'    => 'corrupted_job_state',
+                    'error_message' => $errMsg,
+                    'completed_at'  => gmdate('Y-m-d H:i:s'),
+                ]);
+                if (function_exists('wp_clear_scheduled_hook')) {
+                    wp_clear_scheduled_hook(BackgroundRunner::CRON_WORKER_HOOK, [$jobId]);
+                }
+                return JobManager::formatJobResponse(JobManager::getRawJob($jobId));
+            }
+
+            // Atomically claim fencing lease token so a stale worker cannot overwrite a newer worker's progress
+            if (!JobManager::claimWorkerLease($jobId, $leaseToken, 120)) {
+                Logger::warning("Failed to claim worker lease for job {$jobId}; another active lease may exist.", $jobId, $job['stage'] ?? null);
+                return JobManager::formatJobResponse(JobManager::getRawJob($jobId));
+            }
+            $stageState['worker_lease'] = $leaseToken;
+            $stageState['worker_lease_expires_at'] = time() + 120;
+
+            $stageBeforeSlice = (string) $job['stage'];
+            $progressBeforeSlice = (float) $job['progress_percent'];
+            $countersBeforeSlice = $counters;
+            $stageStateBeforeSlice = self::stripLeaseFields($stageState);
 
             // Execute stages sequentially within budget
             while ((microtime(true) - $startTime) < $budgetSeconds) {
+                if (self::isMemoryNearLimit()) {
+                    Logger::warning("Worker approaching PHP memory_limit; yielding slice safely for job {$jobId}.", $jobId, $job['stage']);
+                    break;
+                }
                 // Re-check cancellation between stages
                 $currentStatus = JobManager::getRawJob($jobId)['status'];
                 if ($currentStatus === 'cancel_requested') {
@@ -150,7 +194,8 @@ class JobWorker
                     return JobManager::formatJobResponse($updated);
                 }
 
-                JobManager::updateJob($jobId, [
+                $stageState['worker_lease_expires_at'] = time() + 120;
+                $persisted = JobManager::updateJobWithLease($jobId, $leaseToken, [
                     'status'            => $job['status'],
                     'stage'             => $job['stage'],
                     'progress_percent'  => $job['progress_percent'],
@@ -158,6 +203,10 @@ class JobWorker
                     'stage_state'       => $stageState,
                     'warnings'          => $warnings,
                 ]);
+                if (!$persisted) {
+                    Logger::warning("Stale worker lease rejected at SQL persistence boundary during stage transition for job {$jobId}.", $jobId, $job['stage']);
+                    return JobManager::formatJobResponse(JobManager::getRawJob($jobId));
+                }
             }
 
             // Re-check if cancellation was requested while the current slice was executing
@@ -169,9 +218,31 @@ class JobWorker
                 return JobManager::formatJobResponse($updated);
             }
 
-            // Save state updates
-            $counters['elapsed_seconds'] = round((float) $counters['elapsed_seconds'] + (microtime(true) - $startTime), 2);
-            JobManager::updateJob($jobId, [
+            // Detect no-progress infinite worker loops on active jobs (including stage_state cursor changes)
+            if ($job['status'] === 'in_progress') {
+                $madeProgress = ($job['stage'] !== $stageBeforeSlice)
+                    || ((float) $job['progress_percent'] !== $progressBeforeSlice)
+                    || ($counters !== $countersBeforeSlice)
+                    || (self::stripLeaseFields($stageState) !== $stageStateBeforeSlice);
+                $stageState['consecutive_noop_slices'] = $madeProgress
+                    ? 0
+                    : ((int) ($stageState['consecutive_noop_slices'] ?? 0) + 1);
+
+                if ((int) $stageState['consecutive_noop_slices'] >= self::MAX_NOOP_SLICES) {
+                    $job['status'] = 'failed';
+                    $job['error_code'] = 'worker_no_progress_loop';
+                    $job['error_message'] = __('Worker made no forward progress across consecutive slices; aborted to prevent an endless loop.', 'wp-backup-migrator');
+                    $job['completed_at'] = gmdate('Y-m-d H:i:s');
+                    Logger::error($job['error_message'], $jobId, $job['stage']);
+                }
+            }
+
+            // Save state updates atomically fenced by worker lease, and release lease on clean slice exit
+            // so the next scheduled slice can immediately claim its own lease token.
+            $counters['elapsed_seconds'] = round((float) ($counters['elapsed_seconds'] ?? 0) + (microtime(true) - $startTime), 2);
+            $stageState['worker_lease'] = '';
+            $stageState['worker_lease_expires_at'] = 0;
+            $savedFinal = JobManager::updateJobWithLease($jobId, $leaseToken, [
                 'status'            => $job['status'],
                 'stage'             => $job['stage'],
                 'progress_percent'  => $job['progress_percent'],
@@ -183,6 +254,10 @@ class JobWorker
                 'completed_at'      => $job['completed_at'],
                 'package_id'        => isset($job['package_id']) ? $job['package_id'] : null,
             ]);
+            if (!$savedFinal) {
+                Logger::warning("Stale worker lease rejected at final slice persistence boundary for job {$jobId}.", $jobId, $job['stage']);
+                return JobManager::formatJobResponse(JobManager::getRawJob($jobId));
+            }
 
             if (in_array($job['status'], ['completed', 'failed', 'cancelled'], true)) {
                 wp_clear_scheduled_hook(\WBM\Jobs\BackgroundRunner::CRON_WORKER_HOOK, [$jobId]);
@@ -218,13 +293,203 @@ class JobWorker
                 'completed_at'  => gmdate('Y-m-d H:i:s'),
             ]);
 
-            $this->cleanupIntermediateFiles($jobId, $stageState ?? []);
+            $this->cleanupIntermediateFiles($jobId, is_array($stageState ?? null) ? $stageState : []);
+            if (function_exists('wp_clear_scheduled_hook')) {
+                wp_clear_scheduled_hook(BackgroundRunner::CRON_WORKER_HOOK, [$jobId]);
+            }
 
             $raw = JobManager::getRawJob($jobId);
             return JobManager::formatJobResponse($raw);
         } finally {
+            $sliceActive = false;
             $lock->release();
         }
+    }
+
+    /**
+     * Decode a JSON job column safely, distinguishing empty from corrupted JSON.
+     *
+     * @param string $raw
+     * @param bool   $allowEmpty
+     * @param bool   $ok
+     * @return array
+     */
+    private static function decodeJsonField($raw, $allowEmpty, &$ok)
+    {
+        $ok = true;
+        if ($raw === null || $raw === '') {
+            return $allowEmpty ? [] : [];
+        }
+        $decoded = json_decode((string) $raw, true);
+        if (json_last_error() !== JSON_ERROR_NONE || !is_array($decoded)) {
+            $ok = false;
+            return [];
+        }
+        return $decoded;
+    }
+
+    /**
+     * Verify this worker still holds the active lease token for the job.
+     *
+     * @param string $jobId
+     * @param string $leaseToken
+     * @return bool
+     */
+    public static function verifyWorkerLease($jobId, $leaseToken)
+    {
+        $latest = JobManager::getRawJob($jobId);
+        if (!$latest) {
+            return false;
+        }
+        $st = !empty($latest['stage_state']) ? json_decode($latest['stage_state'], true) : [];
+        return is_array($st) && (($st['worker_lease'] ?? '') === $leaseToken);
+    }
+
+    /**
+     * Classify whether an error code is safe for bounded transient retry.
+     *
+     * @param string $errorCode
+     * @return bool
+     */
+    public static function isTransientError($errorCode)
+    {
+        return in_array((string) $errorCode, [
+            'worker_lock_contention',
+            'transient_io_timeout',
+            'cron_schedule_retry',
+            'transient_db_disconnect',
+        ], true);
+    }
+
+    /**
+     * Apply bounded transient retry with backoff, or transition to permanent failed state.
+     *
+     * @param array  $job
+     * @param array  $stageState
+     * @param array  $warnings
+     * @param string $errorCode
+     * @param string $errorMessage
+     * @return bool True if scheduled for retry; false if permanent/exhausted failure.
+     */
+    public static function applyTransientRetryOrFail(array &$job, array &$stageState, array &$warnings, $errorCode, $errorMessage)
+    {
+        $safeMsg = Logger::redactSensitiveData((string) $errorMessage);
+        $retryCount = (int) ($stageState['retry_count'] ?? 0);
+
+        if (self::isTransientError($errorCode) && $retryCount < self::MAX_TRANSIENT_RETRIES) {
+            $retryCount++;
+            $backoff = min(60, 5 * (1 << ($retryCount - 1)));
+            $stageState['retry_count'] = $retryCount;
+            $stageState['next_retry_at'] = time() + $backoff;
+            $stageState['last_transient_error'] = $safeMsg;
+            $job['status'] = 'in_progress';
+            $warnings[] = "Transient failure ({$errorCode}), retry {$retryCount}/" . self::MAX_TRANSIENT_RETRIES . " scheduled in {$backoff}s.";
+            return true;
+        }
+
+        $job['status'] = 'failed';
+        $job['error_code'] = self::isTransientError($errorCode) ? 'retry_exhausted' : (string) $errorCode;
+        $job['error_message'] = $safeMsg;
+        $job['completed_at'] = gmdate('Y-m-d H:i:s');
+        return false;
+    }
+
+    /**
+     * Handle fatal PHP shutdown during an active worker slice.
+     *
+     * Respects the worker lease so a stale worker crashing cannot overwrite a newer worker's state,
+     * and guards database calls against unavailable connections.
+     *
+     * @param string       $jobId
+     * @param string       $leaseToken
+     * @param JobLock|null $lock
+     * @param array|null   $lastError
+     * @return bool True if fatal recovery updated the job, false otherwise.
+     */
+    public static function handleFatalShutdown($jobId, $leaseToken, $lock = null, $lastError = null)
+    {
+        $fatalTypes = [E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR];
+        if (!is_array($lastError) || !in_array((int) ($lastError['type'] ?? 0), $fatalTypes, true)) {
+            return false;
+        }
+
+        $updated = false;
+        try {
+            global $wpdb;
+            if ($wpdb && method_exists($wpdb, 'check_connection')) {
+                @$wpdb->check_connection(false);
+            }
+            $msg = Logger::redactSensitiveData('Worker fatal shutdown: ' . ($lastError['message'] ?? 'unknown error'));
+            $updated = JobManager::updateJobWithLease($jobId, $leaseToken, [
+                'status'        => 'failed',
+                'error_code'    => 'worker_fatal_shutdown',
+                'error_message' => $msg,
+                'completed_at'  => gmdate('Y-m-d H:i:s'),
+            ]);
+            if ($updated && function_exists('wp_clear_scheduled_hook')) {
+                wp_clear_scheduled_hook(BackgroundRunner::CRON_WORKER_HOOK, [$jobId]);
+            }
+        } catch (\Throwable $e) {
+            $updated = false;
+        } finally {
+            if ($lock instanceof JobLock) {
+                $lock->release();
+            }
+        }
+
+        return $updated;
+    }
+
+    /**
+     * Strip internal lease/control keys from stage_state when comparing forward progress.
+     *
+     * @param array $stageState
+     * @return array
+     */
+    private static function stripLeaseFields(array $stageState)
+    {
+        unset(
+            $stageState['worker_lease'],
+            $stageState['worker_lease_expires_at'],
+            $stageState['consecutive_noop_slices'],
+            $stageState['retry_count'],
+            $stageState['next_retry_at']
+        );
+        return $stageState;
+    }
+
+    /**
+     * Check whether PHP memory usage is >= 85% of configured memory_limit.
+     *
+     * Handles -1, 0, empty, and malformed values safely.
+     *
+     * @param string|null $limitStrOverride
+     * @param int|null    $usedBytesOverride
+     * @return bool
+     */
+    public static function isMemoryNearLimit($limitStrOverride = null, $usedBytesOverride = null)
+    {
+        $limitStr = trim((string) ($limitStrOverride !== null ? $limitStrOverride : ini_get('memory_limit')));
+        if ($limitStr === '' || $limitStr === '-1') {
+            return false;
+        }
+        if (!preg_match('/^(\d+)\s*([gmk])?$/i', $limitStr, $m)) {
+            return false;
+        }
+        $val = (int) $m[1];
+        if ($val <= 0) {
+            return false;
+        }
+        $unit = isset($m[2]) ? strtolower($m[2]) : '';
+        if ($unit === 'g') {
+            $val *= 1073741824;
+        } elseif ($unit === 'm') {
+            $val *= 1048576;
+        } elseif ($unit === 'k') {
+            $val *= 1024;
+        }
+        $used = $usedBytesOverride !== null ? (int) $usedBytesOverride : memory_get_usage(true);
+        return $used >= (int) floor($val * 0.85);
     }
 
     /**
@@ -455,10 +720,20 @@ class JobWorker
         $counters['tables_processed'] = (int) $dbState['completed_tables'];
         $counters['rows_exported'] = (int) $dbState['total_rows_exported'];
 
+        if (!empty($dbState['warnings']) && is_array($dbState['warnings'])) {
+            foreach ($dbState['warnings'] as $w) {
+                if (!in_array($w, $warnings, true)) {
+                    $warnings[] = $w;
+                }
+            }
+        }
+
         if ($dbState['status'] === 'failed') {
             $job['status'] = 'failed';
             $job['error_code'] = 'database_export_failed';
-            $job['error_message'] = __('Database SQL export failed during processing.', 'wp-backup-migrator');
+            $job['error_message'] = !empty($dbState['error'])
+                ? (string) $dbState['error']
+                : __('Database SQL export failed during processing.', 'wp-backup-migrator');
             $job['completed_at'] = gmdate('Y-m-d H:i:s');
             Logger::error($job['error_message'], $job['job_id'], 'database_export');
             return true;

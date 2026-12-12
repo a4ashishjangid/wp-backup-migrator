@@ -698,6 +698,12 @@ class Batch8TestSuite
         $this->assert('Standalone search_replace sets next_phase=configure_wp', ($srRes['data']['next_phase'] ?? '') === 'configure_wp');
 
         // 10d. Standalone deploy_slice phase=verify_migration
+        // verify_migration now structurally verifies wp-config.php; provide one carrying the destination credentials
+        file_put_contents(
+            $this->testDir . '/wp-config.php',
+            "<?php\ndefine( 'DB_NAME', " . var_export(DB_NAME, true) . " );\ndefine( 'DB_USER', " . var_export(DB_USER, true) . " );\n"
+            . "define( 'DB_PASSWORD', " . var_export(DB_PASSWORD, true) . " );\ndefine( 'DB_HOST', " . var_export(DB_HOST, true) . " );\n\$table_prefix = 'wp_';\n"
+        );
         $verSliceRes = $this->execInstallerAction($installerScript, 'deploy_slice', [
             'package_file' => $mockPkgName,
             'phase'        => 'verify_migration',
@@ -780,7 +786,7 @@ class Batch8TestSuite
             2 => ['pipe', 'w'],
         ];
 
-        $process = proc_open("\"{$phpBin}\" \"{$runnerScript}\"", $descriptorSpec, $pipes, dirname($scriptPath));
+        $process = proc_open([$phpBin, $runnerScript], $descriptorSpec, $pipes, dirname($scriptPath)); // argv array: no shell quoting (PHP 7.4+, Windows-safe, spaces OK)
         $stdout = stream_get_contents($pipes[1]);
         $stderr = stream_get_contents($pipes[2]);
         fclose($pipes[0]); fclose($pipes[1]); fclose($pipes[2]);

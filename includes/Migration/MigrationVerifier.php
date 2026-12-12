@@ -390,6 +390,136 @@ class MigrationVerifier
         }
 
         $requiredConstants = ['DB_NAME', 'DB_USER', 'DB_PASSWORD', 'DB_HOST'];
+
+        if (function_exists('token_get_all')) {
+            $tokens = token_get_all($content);
+            $tCount = count($tokens);
+            $nextSig = static function (int $idx) use ($tokens, $tCount): int {
+                for ($j = $idx + 1; $j < $tCount; $j++) {
+                    if (is_array($tokens[$j]) && in_array($tokens[$j][0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
+                        continue;
+                    }
+                    return $j;
+                }
+                return -1;
+            };
+
+            $foundCounts = array_fill_keys($requiredConstants, 0);
+            $dynamicKeys = [];
+            $unsafeDuplicateKeys = []; // first definition dynamic, or a non-literal later definition
+
+            for ($i = 0; $i < $tCount; $i++) {
+                $tok = $tokens[$i];
+                if (!is_array($tok) || $tok[0] !== T_STRING || strtolower($tok[1]) !== 'define') {
+                    continue;
+                }
+                $openIdx = $nextSig($i);
+                if ($openIdx === -1 || is_array($tokens[$openIdx]) || $tokens[$openIdx] !== '(') {
+                    continue;
+                }
+                $args = [[]];
+                $argIdx = 0;
+                $pDepth = 0;
+                for ($k = $openIdx; $k < $tCount; $k++) {
+                    $t = $tokens[$k];
+                    $tid = is_array($t) ? $t[0] : null;
+                    $tstr = is_array($t) ? $t[1] : $t;
+                    if ($tid === T_WHITESPACE || $tid === T_COMMENT || $tid === T_DOC_COMMENT) {
+                        continue;
+                    }
+                    if ($tstr === '(') {
+                        $pDepth++;
+                        if ($pDepth === 1) {
+                            continue;
+                        }
+                    } elseif ($tstr === ')') {
+                        $pDepth--;
+                        if ($pDepth === 0) {
+                            break;
+                        }
+                    } elseif ($tstr === ',' && $pDepth === 1) {
+                        $argIdx++;
+                        $args[$argIdx] = [];
+                        continue;
+                    }
+                    if ($pDepth >= 1) {
+                        $args[$argIdx][] = $t;
+                    }
+                }
+
+                $arg0 = $args[0] ?? [];
+                $arg1 = $args[1] ?? [];
+                if (count($arg0) === 1 && is_array($arg0[0]) && $arg0[0][0] === T_CONSTANT_ENCAPSED_STRING) {
+                    $cName = substr($arg0[0][1], 1, -1);
+                    if (isset($foundCounts[$cName])) {
+                        $foundCounts[$cName]++;
+                        $isLiteralVal = (count($arg1) === 1 && is_array($arg1[0]) && $arg1[0][0] === T_CONSTANT_ENCAPSED_STRING);
+                        if (!$isLiteralVal) {
+                            $dynamicKeys[] = $cName;
+                            // Only the first definition takes effect; a dynamic one anywhere in a duplicate set is unsafe
+                            $unsafeDuplicateKeys[$cName] = true;
+                        }
+                    }
+                }
+            }
+
+            $missing = [];
+            $duplicates = [];
+            foreach ($foundCounts as $cName => $cnt) {
+                if ($cnt === 0) {
+                    $missing[] = $cName;
+                } elseif ($cnt > 1) {
+                    $duplicates[] = $cName;
+                }
+            }
+
+            if (!empty($duplicates)) {
+                $unsafe = array_values(array_filter($duplicates, static function ($k) use ($unsafeDuplicateKeys) {
+                    return isset($unsafeDuplicateKeys[$k]);
+                }));
+                if (!empty($unsafe)) {
+                    return [
+                        'id'      => 'wp_config',
+                        'name'    => 'WordPress Configuration File (wp-config.php)',
+                        'status'  => 'fail',
+                        'message' => 'wp-config.php contains duplicate definitions involving dynamic expressions for: ' . implode(', ', $unsafe),
+                    ];
+                }
+                // Literal-only duplicates: the first definition wins, later ones are inert; report but do not fail
+                return [
+                    'id'      => 'wp_config',
+                    'name'    => 'WordPress Configuration File (wp-config.php)',
+                    'status'  => 'warning',
+                    'message' => 'wp-config.php contains shadowed duplicate literal definitions for: ' . implode(', ', $duplicates),
+                ];
+            }
+
+            if (!empty($missing)) {
+                return [
+                    'id'      => 'wp_config',
+                    'name'    => 'WordPress Configuration File (wp-config.php)',
+                    'status'  => 'warning',
+                    'message' => 'wp-config.php is present but missing definitions for: ' . implode(', ', $missing),
+                ];
+            }
+
+            if (!empty($dynamicKeys)) {
+                return [
+                    'id'      => 'wp_config',
+                    'name'    => 'WordPress Configuration File (wp-config.php)',
+                    'status'  => 'warning',
+                    'message' => 'wp-config.php uses non-literal/dynamic expressions for: ' . implode(', ', array_unique($dynamicKeys)),
+                ];
+            }
+
+            return [
+                'id'      => 'wp_config',
+                'name'    => 'WordPress Configuration File (wp-config.php)',
+                'status'  => 'pass',
+                'message' => 'wp-config.php exists and contains valid literal database constants.',
+            ];
+        }
+
         $missing = [];
         foreach ($requiredConstants as $c) {
             if (strpos($content, "'{$c}'") === false && strpos($content, "\"{$c}\"") === false) {
@@ -466,14 +596,54 @@ class MigrationVerifier
     private function checkAdminUser(string $prefix): array
     {
         $usersTable = $prefix . 'users';
-        $count = (int) $this->queryVar("SELECT COUNT(*) FROM `{$usersTable}`");
+        $usermetaTable = $prefix . 'usermeta';
+        $capKey = $prefix . 'capabilities';
+        $userCount = (int) $this->queryVar("SELECT COUNT(*) FROM `{$usersTable}`");
 
-        if ($count > 0) {
+        if ($userCount === 0) {
+            return [
+                'id'      => 'admin_user',
+                'name'    => 'Administrator User Accessibility',
+                'status'  => 'warning',
+                'message' => "Zero user accounts found in `{$usersTable}`. You may need to create an administrator user.",
+            ];
+        }
+
+        $escapedLike = str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $usermetaTable);
+        $usermetaExists = !empty($this->queryRows("SHOW TABLES LIKE " . $this->escapeString($escapedLike)));
+        if (!$usermetaExists) {
+            return [
+                'id'      => 'admin_user',
+                'name'    => 'Administrator User Accessibility',
+                'status'  => 'fail',
+                'message' => "Required usermeta table `{$usermetaTable}` is missing.",
+            ];
+        }
+
+        $escapedCapKey = $this->escapeString($capKey);
+        $rawAdminCount = $this->queryVar(
+            "SELECT COUNT(DISTINCT u.ID) FROM `{$usersTable}` u "
+            . "INNER JOIN `{$usermetaTable}` um ON u.ID = um.user_id "
+            . "WHERE um.meta_key = {$escapedCapKey} AND um.meta_value LIKE '%\"administrator\"%'"
+        );
+
+        if ($rawAdminCount === null) {
+            return [
+                'id'      => 'admin_user',
+                'name'    => 'Administrator User Accessibility',
+                'status'  => 'warning',
+                'message' => "Failed to query administrator capabilities in `{$usermetaTable}`.",
+            ];
+        }
+
+        $adminCount = (int) $rawAdminCount;
+
+        if ($adminCount > 0) {
             return [
                 'id'      => 'admin_user',
                 'name'    => 'Administrator User Accessibility',
                 'status'  => 'pass',
-                'message' => "Found {$count} registered user account(s) in `{$usersTable}`.",
+                'message' => "Found {$adminCount} administrator account(s) ({$userCount} total users) for prefix `{$prefix}`.",
             ];
         }
 
@@ -481,7 +651,19 @@ class MigrationVerifier
             'id'      => 'admin_user',
             'name'    => 'Administrator User Accessibility',
             'status'  => 'warning',
-            'message' => "Zero user accounts found in `{$usersTable}`. You may need to create an administrator user.",
+            'message' => "Found {$userCount} user(s) in `{$usersTable}`, but zero administrator capabilities under `{$capKey}` in `{$usermetaTable}`.",
         ];
+    }
+
+    /**
+     * Escape a string literal for MigrationVerifier queries.
+     */
+    private function escapeString(string $value): string
+    {
+        if ($this->mysqli instanceof \mysqli) {
+            return "'" . $this->mysqli->real_escape_string($value) . "'";
+        }
+        global $wpdb;
+        return $wpdb->prepare('%s', $value);
     }
 }

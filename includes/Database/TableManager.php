@@ -223,16 +223,17 @@ class TableManager
         global $wpdb;
 
         if (!preg_match('/^[a-zA-Z0-9_]+$/', $tableName)) {
-            return ['columns' => [], 'single_pk' => null];
+            return ['columns' => [], 'single_pk' => null, 'pk_columns' => [], 'unique_columns' => []];
         }
 
         $rows = $wpdb->get_results("SHOW COLUMNS FROM `{$tableName}`", ARRAY_A);
         if (!is_array($rows) || empty($rows)) {
-            return ['columns' => [], 'single_pk' => null];
+            return ['columns' => [], 'single_pk' => null, 'pk_columns' => [], 'unique_columns' => []];
         }
 
         $columns = [];
         $primaryKey = null;
+        $pkColumns = [];
         $pkCount = 0;
 
         foreach ($rows as $row) {
@@ -243,6 +244,7 @@ class TableManager
 
             if ($isPri) {
                 $primaryKey = $name;
+                $pkColumns[] = $name;
                 $pkCount++;
             }
 
@@ -264,9 +266,57 @@ class TableManager
             ];
         }
 
+        $uniqueColumns = [];
+        if ($pkCount !== 1 && empty($pkColumns)) {
+            $idxRows = $wpdb->get_results("SHOW INDEX FROM `{$tableName}` WHERE Non_unique = 0", ARRAY_A);
+            if (is_array($idxRows) && !empty($idxRows)) {
+                $byIndex = [];
+                $disqualified = [];
+                foreach ($idxRows as $idx) {
+                    $keyName = (string) ($idx['Key_name'] ?? '');
+                    if ($keyName === '') {
+                        continue;
+                    }
+                    // Reject prefix-based indexes (Sub_part > 0) and functional/expression indexes (empty Column_name or non-empty Expression).
+                    $subPart = $idx['Sub_part'] ?? null;
+                    $colName = (string) ($idx['Column_name'] ?? '');
+                    $expr = $idx['Expression'] ?? null;
+                    if (
+                        ($subPart !== null && $subPart !== '' && (int) $subPart > 0)
+                        || $colName === ''
+                        || ($expr !== null && $expr !== '')
+                    ) {
+                        $disqualified[$keyName] = true;
+                        continue;
+                    }
+                    $seq = (int) ($idx['Seq_in_index'] ?? 0);
+                    $byIndex[$keyName][$seq] = $colName;
+                }
+                foreach ($byIndex as $keyName => $colsBySeq) {
+                    if (!empty($disqualified[$keyName])) {
+                        continue;
+                    }
+                    ksort($colsBySeq);
+                    $allNotNull = true;
+                    foreach ($colsBySeq as $c) {
+                        if (!isset($columns[$c]) || !empty($columns[$c]['nullable'])) {
+                            $allNotNull = false;
+                            break;
+                        }
+                    }
+                    if ($allNotNull && !empty($colsBySeq)) {
+                        $uniqueColumns = array_values($colsBySeq);
+                        break;
+                    }
+                }
+            }
+        }
+
         return [
-            'columns'   => $columns,
-            'single_pk' => ($pkCount === 1) ? $primaryKey : null,
+            'columns'        => $columns,
+            'single_pk'      => ($pkCount === 1) ? $primaryKey : null,
+            'pk_columns'     => $pkColumns,
+            'unique_columns' => $uniqueColumns,
         ];
     }
 }

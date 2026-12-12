@@ -340,7 +340,7 @@ class WbmArchiveReader
     public static function validateSlice($path, array &$cursor = [], $budgetSeconds = 15.0)
     {
         $startTime = microtime(true);
-        $budget = max(1.0, (float) $budgetSeconds);
+        $budget = max(0.0001, (float) $budgetSeconds);
 
         $meta = self::readHeaderAndFooter($path);
         if (empty($meta['valid'])) {
@@ -356,32 +356,103 @@ class WbmArchiveReader
 
         if (empty($cursor['initialized'])) {
             $manifest = self::readManifest($path);
-            if (!is_array($manifest) || !isset($manifest['manifest_version'], $manifest['package'])) {
+            if (
+                !is_array($manifest)
+                || empty($manifest['manifest_version'])
+                || !is_string($manifest['manifest_version'])
+                || !isset($manifest['package'])
+                || !is_array($manifest['package'])
+                || !isset($manifest['entries'])
+                || !is_array($manifest['entries'])
+            ) {
                 return [
                     'valid'    => false,
                     'done'     => true,
-                    'errors'   => ['Missing or corrupt manifest inside .wbma archive.'],
+                    'errors'   => ['Missing, malformed, or incomplete manifest inside .wbma archive.'],
                     'manifest' => null,
                     'stats'    => [],
                     'cursor'   => $cursor,
                 ];
             }
 
+            $manifestEntries = [];
+            $manifestErrors = [];
+            foreach ($manifest['entries'] as $idx => $entry) {
+                if (!is_array($entry) || empty($entry['name']) || !is_string($entry['name'])) {
+                    $manifestErrors[] = "Malformed manifest entry at index {$idx}.";
+                    break;
+                }
+                if (!self::isSafeRelativePath($entry['name'])) {
+                    $manifestErrors[] = 'Unsafe path in manifest entry: ' . $entry['name'];
+                    break;
+                }
+                $norm = strtolower(str_replace('\\', '/', trim($entry['name'], '/\\')));
+                if (isset($manifestEntries[$norm])) {
+                    $manifestErrors[] = "Duplicate or conflicting manifest entry: `{$entry['name']}`";
+                    break;
+                }
+                if (!isset($entry['size']) || !is_numeric($entry['size']) || (int) $entry['size'] < 0) {
+                    $manifestErrors[] = "Invalid declared size in manifest for `{$entry['name']}`.";
+                    break;
+                }
+                if (isset($entry['sha256']) && $entry['sha256'] !== '' && !preg_match('/^[a-f0-9]{64}$/i', (string) $entry['sha256'])) {
+                    $manifestErrors[] = "Invalid SHA-256 format in manifest for `{$entry['name']}`.";
+                    break;
+                }
+                if (isset($entry['rolling_sha256']) && $entry['rolling_sha256'] !== '' && !preg_match('/^[a-f0-9]{64}$/i', (string) $entry['rolling_sha256'])) {
+                    $manifestErrors[] = "Invalid rolling SHA-256 format in manifest for `{$entry['name']}`.";
+                    break;
+                }
+                $manifestEntries[$norm] = [
+                    'name'           => $entry['name'],
+                    'size'           => (int) $entry['size'],
+                    'sha256'         => isset($entry['sha256']) ? strtolower((string) $entry['sha256']) : '',
+                    'rolling_sha256' => isset($entry['rolling_sha256']) ? strtolower((string) $entry['rolling_sha256']) : '',
+                ];
+            }
+
+            if (empty($manifestErrors) && !empty($manifest['package']['has_database']) && isset($manifest['package']['database']) && is_array($manifest['package']['database'])) {
+                $dbMeta = $manifest['package']['database'];
+                if (isset($dbMeta['size_bytes']) && (!is_numeric($dbMeta['size_bytes']) || (int) $dbMeta['size_bytes'] < 0)) {
+                    $manifestErrors[] = 'Invalid database size_bytes in manifest.';
+                } elseif (!empty($dbMeta['sha256']) && !preg_match('/^[a-f0-9]{64}$/i', (string) $dbMeta['sha256'])) {
+                    $manifestErrors[] = 'Invalid database sha256 format in manifest.';
+                }
+            }
+
+            if (!empty($manifestErrors)) {
+                return [
+                    'valid'    => false,
+                    'done'     => true,
+                    'errors'   => $manifestErrors,
+                    'manifest' => $manifest,
+                    'stats'    => [],
+                    'cursor'   => $cursor,
+                ];
+            }
+
             $cursor = [
-                'initialized'     => true,
-                'offset'          => self::HEADER_SIZE,
-                'manifest_offset' => $meta['manifest_offset'],
-                'expected_dirs'   => $meta['dir_count'],
-                'expected_files'  => $meta['file_count'],
-                'dir_count'       => 0,
-                'file_count'      => 0,
-                'in_stream'       => null, // null|'file'|'db'
-                'expected_chunks' => 0,
-                'expected_bytes'  => 0,
-                'chunk_index'     => 0,
-                'stream_bytes'    => 0,
-                'seen_paths'      => [],
-                'manifest'        => $manifest,
+                'initialized'      => true,
+                'offset'           => self::HEADER_SIZE,
+                'manifest_offset'  => $meta['manifest_offset'],
+                'expected_dirs'    => $meta['dir_count'],
+                'expected_files'   => $meta['file_count'],
+                'dir_count'        => 0,
+                'file_count'       => 0,
+                'in_stream'        => null, // null|'file'|'db'
+                'current_key'      => '',
+                'current_name'     => '',
+                'expected_chunks'  => 0,
+                'expected_bytes'   => 0,
+                'chunk_index'         => 0,
+                'stream_bytes'        => 0,
+                'stream_start_offset' => 0,
+                'rolling_sha'         => hash('sha256', ''),
+                'strict_entries'   => (!empty($manifestEntries) || isset($manifest['package']['filesystem'])),
+                'seen_paths'       => [],
+                'manifest_entries' => $manifestEntries,
+                'matched_entries'  => [],
+                'manifest'         => $manifest,
             ];
         }
 
@@ -399,12 +470,16 @@ class WbmArchiveReader
 
         $errors = [];
         $manifestOffset = (int) $cursor['manifest_offset'];
+        $streamShaCtx = null;
+        $streamShaComplete = false;
+        $processedInSlice = 0;
 
         try {
             @fseek($fp, (int) $cursor['offset']);
 
             while ((int) ftell($fp) < $manifestOffset) {
-                if ((microtime(true) - $startTime) >= $budget) {
+                $elapsed = microtime(true) - $startTime;
+                if ($processedInSlice > 0 && $elapsed >= $budget) {
                     $cursor['offset'] = (int) ftell($fp);
                     return [
                         'valid'    => true,
@@ -427,6 +502,7 @@ class WbmArchiveReader
                     break;
                 }
                 $type = ord($typeByte);
+                $processedInSlice++;
 
                 if ($type === self::RECORD_DIR) {
                     if ($cursor['in_stream'] !== null) {
@@ -478,10 +554,16 @@ class WbmArchiveReader
                     }
                     $cursor['seen_paths'][$normKey] = true;
                     $cursor['in_stream'] = 'file';
+                    $cursor['current_key'] = $normKey;
+                    $cursor['current_name'] = $relPath;
                     $cursor['expected_bytes'] = (int) $u['file_size'];
                     $cursor['expected_chunks'] = (int) $u['expected_chunks'];
                     $cursor['chunk_index'] = 0;
                     $cursor['stream_bytes'] = 0;
+                    $cursor['stream_start_offset'] = (int) ftell($fp);
+                    $cursor['rolling_sha'] = hash('sha256', '');
+                    $streamShaCtx = hash_init('sha256');
+                    $streamShaComplete = true;
                 } elseif ($type === self::RECORD_DB_START) {
                     if ($cursor['in_stream'] !== null) {
                         $errors[] = 'Nested DB_START inside open stream.';
@@ -494,10 +576,16 @@ class WbmArchiveReader
                     }
                     $u = unpack('Psql_size/Vexpected_chunks', $hdr);
                     $cursor['in_stream'] = 'db';
+                    $cursor['current_key'] = '__database__';
+                    $cursor['current_name'] = 'database.sql';
                     $cursor['expected_bytes'] = (int) $u['sql_size'];
                     $cursor['expected_chunks'] = (int) $u['expected_chunks'];
                     $cursor['chunk_index'] = 0;
                     $cursor['stream_bytes'] = 0;
+                    $cursor['stream_start_offset'] = (int) ftell($fp);
+                    $cursor['rolling_sha'] = hash('sha256', '');
+                    $streamShaCtx = hash_init('sha256');
+                    $streamShaComplete = true;
                 } elseif ($type === self::RECORD_CHUNK) {
                     if ($cursor['in_stream'] === null) {
                         $errors[] = 'Orphan CHUNK record outside stream.';
@@ -531,6 +619,10 @@ class WbmArchiveReader
                         $errors[] = "Chunk decompression or CRC32b mismatch at chunk #{$chunkIndex}.";
                         break;
                     }
+                    if ($streamShaComplete && $streamShaCtx !== null) {
+                        hash_update($streamShaCtx, $raw);
+                    }
+                    $cursor['rolling_sha'] = hash('sha256', hex2bin($cursor['rolling_sha']) . hash('sha256', $raw, true));
                     $cursor['chunk_index']++;
                     $cursor['stream_bytes'] += $origLen;
                 } elseif ($type === self::RECORD_FILE_END || $type === self::RECORD_DB_END) {
@@ -552,8 +644,56 @@ class WbmArchiveReader
                         $errors[] = 'Stream end size or chunk count mismatch.';
                         break;
                     }
+
+                    if ($streamShaComplete && $streamShaCtx !== null) {
+                        $actualSha = hash_final($streamShaCtx);
+                    } else {
+                        $actualSha = self::computeStreamSha256($path, (int) ($cursor['stream_start_offset'] ?? 0), (int) $cursor['expected_chunks']);
+                    }
+                    $streamShaCtx = null;
+                    $streamShaComplete = false;
+
+                    if ($actualSha === false) {
+                        $errors[] = 'Failed to recompute SHA-256 for multi-slice stream `' . ($cursor['current_name'] ?? 'unknown') . '`.';
+                        break;
+                    }
+
                     if ($type === self::RECORD_FILE_END) {
+                        $fKey = $cursor['current_key'];
+                        $fName = $cursor['current_name'];
+                        if (!empty($cursor['strict_entries'])) {
+                            if (!isset($cursor['manifest_entries'][$fKey])) {
+                                $errors[] = "Unmanifested file in archive: `{$fName}`.";
+                                break;
+                            }
+                            $mEntry = $cursor['manifest_entries'][$fKey];
+                            if ((int) $mEntry['size'] !== (int) $cursor['stream_bytes']) {
+                                $errors[] = "Declared file size mismatch for `{$fName}` (manifest {$mEntry['size']}, archive {$cursor['stream_bytes']}).";
+                                break;
+                            }
+                            if ($mEntry['sha256'] !== '' && !hash_equals($mEntry['sha256'], $actualSha)) {
+                                $errors[] = "Manifest SHA-256 mismatch for `{$fName}`.";
+                                break;
+                            }
+                            if ($mEntry['rolling_sha256'] !== '' && !hash_equals($mEntry['rolling_sha256'], $cursor['rolling_sha'])) {
+                                $errors[] = "Manifest rolling SHA-256 mismatch for `{$fName}`.";
+                                break;
+                            }
+                            $cursor['matched_entries'][$fKey] = true;
+                        }
                         $cursor['file_count']++;
+                    } else {
+                        $dbMeta = $cursor['manifest']['package']['database'] ?? null;
+                        if (is_array($dbMeta)) {
+                            if (isset($dbMeta['size_bytes']) && (int) $dbMeta['size_bytes'] > 0 && (int) $dbMeta['size_bytes'] !== (int) $cursor['stream_bytes']) {
+                                $errors[] = "Declared database size mismatch (manifest {$dbMeta['size_bytes']}, archive {$cursor['stream_bytes']}).";
+                                break;
+                            }
+                            if (!empty($dbMeta['sha256']) && !hash_equals(strtolower((string) $dbMeta['sha256']), $actualSha)) {
+                                $errors[] = 'Manifest database SHA-256 mismatch.';
+                                break;
+                            }
+                        }
                     }
                     $cursor['in_stream'] = null;
                 } else {
@@ -577,6 +717,13 @@ class WbmArchiveReader
                     $cursor['dir_count'],
                     $cursor['file_count']
                 );
+            } else {
+                foreach ($cursor['manifest_entries'] as $mKey => $mInfo) {
+                    if (empty($cursor['matched_entries'][$mKey])) {
+                        $errors[] = "Manifest entry missing from archive: `{$mInfo['name']}`.";
+                        break;
+                    }
+                }
             }
         }
 
@@ -774,7 +921,7 @@ class WbmArchiveReader
         }
 
         $startTime = microtime(true);
-        $budget = max(1.0, (float) $budgetSeconds);
+        $budget = max(0.0001, (float) $budgetSeconds);
         $manifestOffset = (int) $cursor['manifest_offset'];
         $skipRegex = isset($options['skip_regex']) ? (string) $options['skip_regex'] : '';
         $manifestHashes = isset($options['manifest_hashes']) && is_array($options['manifest_hashes']) ? $options['manifest_hashes'] : [];
@@ -1097,6 +1244,64 @@ class WbmArchiveReader
             $buf .= $part;
         }
         return $buf;
+    }
+
+    /**
+     * Recompute full-stream SHA-256 in bounded O(1) memory for a stream that spanned multiple validation slices.
+     *
+     * @param string $path
+     * @param int    $streamStartOffset Byte offset immediately after FILE_START or DB_START.
+     * @param int    $expectedChunks
+     * @return string|false Lowercase 64-char SHA-256 hex digest, or false on read/chunk error.
+     */
+    private static function computeStreamSha256($path, $streamStartOffset, $expectedChunks)
+    {
+        if ($streamStartOffset < self::HEADER_SIZE || $expectedChunks < 0) {
+            return false;
+        }
+
+        $fp = @fopen($path, 'rb');
+        if (!$fp) {
+            return false;
+        }
+
+        try {
+            if (@fseek($fp, $streamStartOffset) !== 0) {
+                return false;
+            }
+            $ctx = hash_init('sha256');
+            for ($c = 0; $c < $expectedChunks; $c++) {
+                $tByte = @fread($fp, 1);
+                if ($tByte === false || $tByte === '' || ord($tByte) !== self::RECORD_CHUNK) {
+                    return false;
+                }
+                $hdr = self::readExact($fp, 17);
+                if ($hdr === false) {
+                    return false;
+                }
+                $u = unpack('Ccomp_flag/Vchunk_index/Vorig_len/Vcomp_len/a4crc', $hdr);
+                if ((int) $u['chunk_index'] !== $c) {
+                    return false;
+                }
+                $origLen = (int) $u['orig_len'];
+                $compLen = (int) $u['comp_len'];
+                if ($origLen <= 0 || $origLen > self::MAX_CHUNK_SIZE || $compLen <= 0 || $compLen > (self::MAX_CHUNK_SIZE + 4096)) {
+                    return false;
+                }
+                $payload = self::readExact($fp, $compLen);
+                if ($payload === false) {
+                    return false;
+                }
+                $raw = self::decodePayload($payload, (int) $u['comp_flag'], $origLen, $u['crc']);
+                if ($raw === false) {
+                    return false;
+                }
+                hash_update($ctx, $raw);
+            }
+            return hash_final($ctx);
+        } finally {
+            @fclose($fp);
+        }
     }
 
     /**

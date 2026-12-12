@@ -279,16 +279,16 @@ class WbmCliCommand
         $wait = !isset($assocArgs['wait']) || Utils\get_flag_value($assocArgs, 'wait', true);
         $budget = isset($assocArgs['budget']) ? (float) $assocArgs['budget'] : 15.0;
 
-        $job = JobManager::createJob($name, $type, [
-            'mode'   => $type,
+        $jobType = ($type === 'db') ? 'database' : $type;
+        $jobId = JobManager::createJob($name, $jobType, [
+            'mode'   => $jobType,
             'source' => 'wp_cli',
         ]);
 
-        if (empty($job['job_id'])) {
+        if (empty($jobId) || !is_string($jobId)) {
             WP_CLI::error('Failed to create backup job.');
         }
 
-        $jobId = $job['job_id'];
         WP_CLI::log(sprintf('Created backup job: %s (Type: %s, Name: "%s")', $jobId, $type, $name));
 
         if (!$wait) {
@@ -539,17 +539,16 @@ class WbmCliCommand
         WP_CLI::confirm('Are you sure you want to proceed with the restoration?', $assocArgs);
 
         // 3. Create restore job
-        $job = JobManager::createJob('CLI Restore', 'restore', [
+        $jobId = JobManager::createJob('CLI Restore', 'restore', [
             'package_id' => $packageId,
             'mode'       => $mode,
             'source'     => 'wp_cli',
         ]);
 
-        if (empty($job['job_id'])) {
+        if (empty($jobId) || !is_string($jobId)) {
             WP_CLI::error('Failed to create restore job.');
         }
 
-        $jobId = $job['job_id'];
         WP_CLI::log(sprintf('Created restore job: %s', $jobId));
 
         // 4. Execute slices in CLI until complete

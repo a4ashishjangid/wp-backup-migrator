@@ -60,8 +60,8 @@ class Batch1TestSuite
     {
         $this->assert(
             'WBM_VERSION defined',
-            defined('WBM_VERSION') && WBM_VERSION === '0.1.0-alpha',
-            'Expected WBM_VERSION to be 0.1.0-alpha'
+            defined('WBM_VERSION') && WBM_VERSION === '0.0.2',
+            'Expected WBM_VERSION to be 0.0.2'
         );
 
         $this->assert(

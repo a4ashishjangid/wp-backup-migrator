@@ -49,17 +49,57 @@ define('WBM_DONE_LOCK', __DIR__ . '/.wbm_installer_done.lock');
 define('WBM_RUN_LOCK', __DIR__ . '/.wbm_installer.lock');
 define('WBM_INSTALLER_LOG_DIR', __DIR__ . '/.wbm_installer_logs');
 define('WBM_INSTALLER_LOG_ID', substr(hash('sha256', basename(__FILE__)), 0, 16));
+define('WBM_DEPLOY_STATE_FILE', __DIR__ . '/.wbm_deploy_state_' . WBM_INSTALLER_LOG_ID . '.json');
 
 // 2. Check for Permanent Post-Migration Lockout
 if (file_exists(WBM_DONE_LOCK)) {
+    if (session_status() === PHP_SESSION_NONE) {
+        session_set_cookie_params([
+            'lifetime' => 7200,
+            'path'     => '/',
+            'httponly' => true,
+            'samesite' => 'Lax',
+        ]);
+        session_start();
+    }
+    if (empty($_SESSION['wbm_unlock_csrf'])) {
+        $_SESSION['wbm_unlock_csrf'] = bin2hex(random_bytes(32));
+    }
+
+    $hasLockAuth = !empty($embeddedConfig['token_hash']) || !empty($embeddedConfig['password_hash']);
+    $unlockError = '';
+
     if (isset($_POST['action']) && $_POST['action'] === 'unlock_installer') {
-        @unlink(WBM_DONE_LOCK);
-        if (session_status() === PHP_SESSION_NONE) {
-            session_start();
+        $postedCsrf = (string) ($_POST['csrf_token'] ?? '');
+        $sessionCsrf = (string) ($_SESSION['wbm_unlock_csrf'] ?? '');
+        if ($postedCsrf === '' || $sessionCsrf === '' || !hash_equals($sessionCsrf, $postedCsrf)) {
+            $unlockError = 'Invalid or missing CSRF token.';
+        } elseif ($hasLockAuth) {
+            $postedToken = trim((string) ($_POST['unlock_token'] ?? ''));
+            $tokenHash = $embeddedConfig['token_hash'] ?? null;
+            $passHash  = $embeddedConfig['password_hash'] ?? null;
+            $tokenOk = false;
+            if ($postedToken !== '') {
+                if ($tokenHash && hash_equals($tokenHash, hash('sha256', $postedToken))) {
+                    $tokenOk = true;
+                } elseif ($passHash && password_verify($postedToken, $passHash)) {
+                    $tokenOk = true;
+                }
+            }
+            if (!$tokenOk) {
+                $unlockError = 'Authorization required: valid installer password or access token is required to unlock.';
+            }
+        } elseif (empty($_SESSION['wbm_authenticated'])) {
+            $unlockError = 'Authorization required: only an authenticated installer session may unlock.';
         }
-        unset($_SESSION['wbm_installer'], $_SESSION['wbm_deploy_state'], $_SESSION['wbm_authenticated']);
-        header('Location: ' . basename(WBM_INSTALLER_FILE));
-        exit;
+
+        if ($unlockError === '') {
+            @unlink(WBM_DONE_LOCK);
+            @unlink(WBM_DEPLOY_STATE_FILE);
+            unset($_SESSION['wbm_installer'], $_SESSION['wbm_deploy_state'], $_SESSION['wbm_authenticated'], $_SESSION['wbm_unlock_csrf']);
+            header('Location: ' . basename(WBM_INSTALLER_FILE));
+            exit;
+        }
     }
 
     http_response_code(403);
@@ -67,6 +107,7 @@ if (file_exists(WBM_DONE_LOCK)) {
          'body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#f0f2f5;padding:40px;display:flex;justify-content:center;margin:0;}' .
          '.box{max-width:580px;background:#fff;padding:36px;border-radius:8px;box-shadow:0 2px 10px rgba(0,0,0,0.08);border-left:4px solid #00a32a;}' .
          'h2{margin:0 0 12px;color:#1d2327;font-size:22px;}p{color:#50575e;line-height:1.6;font-size:14px;margin:8px 0;}' .
+         '.err{background:#fcf0f1;border:1px solid #d63638;color:#8a1c1e;padding:10px 12px;border-radius:4px;margin:12px 0;font-size:13px;}' .
          '.btn{display:inline-block;padding:9px 18px;border-radius:4px;font-weight:600;font-size:14px;text-decoration:none;cursor:pointer;border:1px solid transparent;}' .
          '.btn-primary{background:#2271b1;color:#fff;}' .
          '.btn-primary:hover{background:#135e96;}' .
@@ -75,6 +116,7 @@ if (file_exists(WBM_DONE_LOCK)) {
          '</style></head><body>' .
          '<div class="box">' .
          '<h2>Migration Completed &amp; Installer Locked</h2>' .
+         ($unlockError !== '' ? '<div class="err">' . htmlspecialchars($unlockError) . '</div>' : '') .
          '<p>This standalone migration installer has already executed successfully and has been locked to protect your site.</p>' .
          '<p>For security, please delete this installer file (<code>' . htmlspecialchars(basename(WBM_INSTALLER_FILE)) . '</code>) from your server once you are satisfied with your migration.</p>' .
          '<div style="display:flex;gap:12px;align-items:center;margin-top:24px;flex-wrap:wrap;">' .
@@ -82,10 +124,12 @@ if (file_exists(WBM_DONE_LOCK)) {
          '<a href="./" class="btn btn-outline">Visit Website</a>' .
          '<button type="button" class="btn btn-outline" onclick="document.getElementById(\'wbm-unlock-confirm\').style.display=\'block\';this.style.display=\'none\';">&#8634; Restore Backup Again / Re-run Installer</button>' .
          '</div>' .
-         '<div id="wbm-unlock-confirm" style="display:none;margin-top:16px;padding:14px 16px;background:#fff8e5;border:1px solid #f0d78c;border-radius:8px;">' .
+         '<div id="wbm-unlock-confirm" style="display:' . ($unlockError !== '' ? 'block' : 'none') . ';margin-top:16px;padding:14px 16px;background:#fff8e5;border:1px solid #f0d78c;border-radius:8px;">' .
          '<p style="margin:0 0 10px;font-size:13px;color:#7a5d00;"><strong>Confirm Re-run:</strong> Unlocking will allow overwriting or re-deploying the database and site files.</p>' .
-         '<form method="POST" style="display:flex;gap:10px;align-items:center;margin:0;">' .
+         '<form method="POST" style="display:flex;gap:10px;align-items:center;margin:0;flex-wrap:wrap;">' .
          '<input type="hidden" name="action" value="unlock_installer">' .
+         '<input type="hidden" name="csrf_token" value="' . htmlspecialchars($_SESSION['wbm_unlock_csrf']) . '">' .
+         ($hasLockAuth ? '<input type="password" name="unlock_token" required placeholder="Installer password or token" style="padding:7px 10px;border:1px solid #c3c4c7;border-radius:4px;font-size:13px;">' : '') .
          '<button type="submit" class="btn btn-primary">Yes, Unlock &amp; Re-run</button>' .
          '<button type="button" class="btn btn-outline" onclick="document.getElementById(\'wbm-unlock-confirm\').style.display=\'none\';">Cancel</button>' .
          '</form>' .
@@ -219,6 +263,124 @@ class WbmStandaloneInstaller
     }
 
     /**
+     * Derive signing key for file-backed deployment state.
+     */
+    private function getDeployStateSigningKey(): string
+    {
+        if (!empty($this->config['state_secret']) && is_string($this->config['state_secret'])) {
+            return hash('sha256', $this->config['state_secret'] . '|' . WBM_INSTALLER_LOG_ID);
+        }
+        return hash(
+            'sha256',
+            (string) ($this->config['token_hash'] ?? '') . '|' . (string) ($this->config['password_hash'] ?? '') . '|' . WBM_INSTALLER_FILE . '|' . WBM_INSTALLER_LOG_ID
+        );
+    }
+
+    /**
+     * Persist deployment state to session and an HMAC-signed local file.
+     */
+    private function saveDeployState(array $state): void
+    {
+        $_SESSION['wbm_deploy_state'] = $state;
+
+        $envelopePayload = [
+            'updated_at'    => time(),
+            'ttl'           => 7200,
+            'deployment_id' => WBM_INSTALLER_LOG_ID,
+            'package_id'    => (string) ($this->config['package_id'] ?? ''),
+            'state'         => $state,
+        ];
+        $payloadJson = json_encode($envelopePayload);
+        if ($payloadJson === false) {
+            throw new \RuntimeException('Failed to encode deployment state.');
+        }
+
+        $envelope = json_encode([
+            'payload' => $payloadJson,
+            'sig'     => hash_hmac('sha256', $payloadJson, $this->getDeployStateSigningKey()),
+        ]);
+        if ($envelope === false || @file_put_contents(WBM_DEPLOY_STATE_FILE, $envelope, LOCK_EX) === false) {
+            throw new \RuntimeException('Failed to persist deployment state to disk.');
+        }
+    }
+
+    /**
+     * Load and verify deployment state from session or signed local file.
+     */
+    private function loadDeployState(bool $required = true): ?array
+    {
+        if (!empty($_SESSION['wbm_deploy_state']) && is_array($_SESSION['wbm_deploy_state'])) {
+            return $_SESSION['wbm_deploy_state'];
+        }
+
+        if (!file_exists(WBM_DEPLOY_STATE_FILE)) {
+            if ($required) {
+                throw new \RuntimeException('Deployment state missing. Please re-initialize deployment.');
+            }
+            return null;
+        }
+
+        $raw = @file_get_contents(WBM_DEPLOY_STATE_FILE);
+        $decoded = is_string($raw) ? json_decode($raw, true) : null;
+        if (!is_array($decoded) || !isset($decoded['payload'], $decoded['sig']) || !is_string($decoded['payload']) || !is_string($decoded['sig'])) {
+            $this->clearDeployState();
+            if ($required) {
+                throw new \RuntimeException('Deployment state is corrupted or tampered. Please re-initialize deployment.');
+            }
+            return null;
+        }
+
+        $expectedSig = hash_hmac('sha256', $decoded['payload'], $this->getDeployStateSigningKey());
+        if (!hash_equals($expectedSig, $decoded['sig'])) {
+            $this->clearDeployState();
+            if ($required) {
+                throw new \RuntimeException('Deployment state signature verification failed. Please re-initialize deployment.');
+            }
+            return null;
+        }
+
+        $inner = json_decode($decoded['payload'], true);
+        if (!is_array($inner) || !isset($inner['updated_at'], $inner['ttl'], $inner['deployment_id'], $inner['package_id'], $inner['state']) || !is_array($inner['state'])) {
+            $this->clearDeployState();
+            if ($required) {
+                throw new \RuntimeException('Deployment state payload is invalid. Please re-initialize deployment.');
+            }
+            return null;
+        }
+
+        if (!hash_equals((string) WBM_INSTALLER_LOG_ID, (string) $inner['deployment_id'])
+            || !hash_equals((string) ($this->config['package_id'] ?? ''), (string) $inner['package_id'])) {
+            $this->clearDeployState();
+            if ($required) {
+                throw new \RuntimeException('Deployment state belongs to a different deployment or package.');
+            }
+            return null;
+        }
+
+        if ((time() - (int) $inner['updated_at']) > (int) $inner['ttl']) {
+            $this->clearDeployState();
+            if ($required) {
+                throw new \RuntimeException('Deployment state has expired. Please re-initialize deployment.');
+            }
+            return null;
+        }
+
+        $_SESSION['wbm_deploy_state'] = $inner['state'];
+        return $inner['state'];
+    }
+
+    /**
+     * Remove deployment state from session and disk.
+     */
+    private function clearDeployState(): void
+    {
+        unset($_SESSION['wbm_deploy_state']);
+        if (file_exists(WBM_DEPLOY_STATE_FILE)) {
+            @unlink(WBM_DEPLOY_STATE_FILE);
+        }
+    }
+
+    /**
      * Action: Authentication & CSRF issuance.
      */
     private function actionAuth()
@@ -304,7 +466,21 @@ class WbmStandaloneInstaller
             'package_id'    => $this->config['package_id'] ?? null,
             'package_name'  => $this->config['package_name'] ?? null,
             'has_token'     => $hasToken,
+            'deploy_activity' => $authenticated ? $this->readDeployActivity() : null,
         ]);
+    }
+
+    /**
+     * Last persisted deployment activity (phase/step/counters only; never credentials), for refreshed or polling views.
+     */
+    private function readDeployActivity(): ?array
+    {
+        try {
+            $st = $this->loadDeployState(false);
+        } catch (\Throwable $e) {
+            return null;
+        }
+        return (is_array($st) && is_array($st['activity'] ?? null)) ? $st['activity'] : null;
     }
 
     /**
@@ -552,15 +728,32 @@ class WbmStandaloneInstaller
         $existingCount = $tablesRes ? $tablesRes->num_rows : 0;
 
         $serverVer = $conn->server_info;
+        $verCommentRes = $conn->query("SELECT @@version_comment");
+        $verComment = ($verCommentRes && ($vcRow = $verCommentRes->fetch_row())) ? (string) $vcRow[0] : '';
+        $dbEngine = (stripos($serverVer, 'mariadb') !== false || stripos($verComment, 'mariadb') !== false) ? 'MariaDB' : 'MySQL';
+
+        $availCollations = [];
+        $colRes = $conn->query("SHOW COLLATION");
+        if ($colRes) {
+            while ($cRow = $colRes->fetch_assoc()) {
+                $colName = (string) ($cRow['Collation'] ?? '');
+                if ($colName !== '' && preg_match('/^(utf8mb4|utf8mb3|utf8|latin1)_/i', $colName)) {
+                    $availCollations[] = $colName;
+                }
+            }
+            sort($availCollations);
+        }
         $conn->close();
 
-        $this->logInstaller('INFO', "Database connection and privilege probe succeeded (MySQL {$serverVer}, existing_tables={$existingCount}).");
+        $this->logInstaller('INFO', "Database connection and privilege probe succeeded ({$dbEngine} {$serverVer}, existing_tables={$existingCount}).");
 
         echo json_encode([
-            'success'         => true,
-            'server_version'  => $serverVer,
-            'existing_tables' => $existingCount,
-            'warnings'        => $existingCount > 0 ? ["Target database contains {$existingCount} existing tables. Existing tables with matching prefixes may be overwritten."] : [],
+            'success'              => true,
+            'server_version'       => $serverVer,
+            'db_engine'            => $dbEngine,
+            'available_collations' => $availCollations,
+            'existing_tables'      => $existingCount,
+            'warnings'             => $existingCount > 0 ? ["Target database contains {$existingCount} existing tables. Existing tables with matching prefixes may be overwritten."] : [],
         ]);
     }
 
@@ -754,16 +947,21 @@ class WbmStandaloneInstaller
         $postedPrefix = trim((string) ($_POST['db_prefix'] ?? 'wp_'));
         $effectivePrefix = ($hasDatabase && $sourcePrefix !== '') ? $sourcePrefix : ($postedPrefix !== '' ? $postedPrefix : 'wp_');
 
+        $postedCharset = preg_replace('/[^a-zA-Z0-9_]/', '', trim((string) ($_POST['db_charset'] ?? '')));
+        $postedCollation = preg_replace('/[^a-zA-Z0-9_]/', '', trim((string) ($_POST['db_collation'] ?? '')));
+
         $dbCreds = [
-            'host'   => trim((string) ($_POST['db_host'] ?? 'localhost')),
-            'user'   => trim((string) ($_POST['db_user'] ?? '')),
-            'pass'   => (string) ($_POST['db_pass'] ?? ''),
-            'name'   => trim((string) ($_POST['db_name'] ?? '')),
-            'prefix' => $effectivePrefix,
+            'host'      => trim((string) ($_POST['db_host'] ?? 'localhost')),
+            'user'      => trim((string) ($_POST['db_user'] ?? '')),
+            'pass'      => (string) ($_POST['db_pass'] ?? ''),
+            'name'      => trim((string) ($_POST['db_name'] ?? '')),
+            'prefix'    => $effectivePrefix,
+            'charset'   => $postedCharset,
+            'collation' => $postedCollation,
         ];
 
-        // Save session migration state
-        $_SESSION['wbm_deploy_state'] = [
+        // Save migration state to signed local file + session
+        $deployState = [
             'package_file'    => basename($zipPath),
             'has_database'    => $hasDatabase,
             'db_sql_path'     => $hasDatabase ? WBM_STAGING_DIR . '/database.sql' : null,
@@ -778,6 +976,7 @@ class WbmStandaloneInstaller
             'dest_path'       => trim((string) ($_POST['dest_path'] ?? WBM_TARGET_DIR)),
             'db_creds'        => $dbCreds,
         ];
+        $this->saveDeployState($deployState);
 
         $this->logBootstrap('INFO', 'Bootstrap staging initialized for ' . basename($zipPath) . ' (has_database=' . ($hasDatabase ? 'true' : 'false') . ', prefix=' . $effectivePrefix . ').');
         $this->logInstaller('INFO', 'Deployment initialized for package ' . basename($zipPath) . ' (has_database=' . ($hasDatabase ? 'true' : 'false') . ', prefix=' . $effectivePrefix . ').');
@@ -790,6 +989,264 @@ class WbmStandaloneInstaller
             'progress'     => 10,
             'message'      => "Initialization complete (using prefix '{$effectivePrefix}'). Starting database import...",
         ]);
+    }
+
+    /**
+     * Inspect destination MySQL/MariaDB collations and charsets for safe DDL adaptation.
+     */
+    private function inspectDestinationCapabilities(\mysqli $conn): array
+    {
+        $collations = [];
+        $res = $conn->query("SHOW COLLATION");
+        if ($res) {
+            while ($row = $res->fetch_assoc()) {
+                if (!empty($row['Collation'])) {
+                    $colLower = strtolower((string) $row['Collation']);
+                    $csLower  = strtolower((string) ($row['Charset'] ?? ''));
+                    $collations[$colLower] = $csLower;
+                }
+            }
+        }
+
+        $charsets = [];
+        $defaultCollation = [];
+        $csRes = $conn->query("SHOW CHARACTER SET");
+        if ($csRes) {
+            while ($row = $csRes->fetch_assoc()) {
+                if (!empty($row['Charset'])) {
+                    $csLower = strtolower((string) $row['Charset']);
+                    $charsets[$csLower] = true;
+                    if (!empty($row['Default collation'])) {
+                        $defaultCollation[$csLower] = strtolower((string) $row['Default collation']);
+                    }
+                }
+            }
+        }
+
+        return [
+            'collations'        => $collations,
+            'charsets'          => $charsets,
+            'default_collation' => $defaultCollation,
+        ];
+    }
+
+    /**
+     * Validate user-selected target charset and collation against destination capabilities.
+     */
+    private function validateTargetCharsetAndCollation(string $overrideCharset, string $overrideCollation, array $capabilities): void
+    {
+        $charsets = isset($capabilities['charsets']) && is_array($capabilities['charsets']) ? $capabilities['charsets'] : [];
+        $collations = isset($capabilities['collations']) && is_array($capabilities['collations']) ? $capabilities['collations'] : [];
+
+        $csLower = strtolower($overrideCharset);
+        $colLower = strtolower($overrideCollation);
+
+        if ($csLower !== '' && !empty($charsets) && empty($charsets[$csLower])) {
+            throw new \RuntimeException("Selected target charset '{$overrideCharset}' is not supported by the destination database server.");
+        }
+
+        if ($colLower !== '' && !empty($collations) && !isset($collations[$colLower])) {
+            throw new \RuntimeException("Selected target collation '{$overrideCollation}' is not supported by the destination database server.");
+        }
+
+        if ($csLower !== '' && $colLower !== '' && !empty($collations[$colLower]) && $collations[$colLower] !== $csLower) {
+            throw new \RuntimeException("Selected target collation '{$overrideCollation}' is not compatible with charset '{$overrideCharset}'.");
+        }
+    }
+
+    /**
+     * Adapt CREATE/ALTER TABLE/DATABASE and SET NAMES statements for destination charset and collation compatibility.
+     */
+    private function adaptSqlStatementForInstaller(
+        string $rawSql,
+        array $capabilities,
+        string $overrideCharset,
+        string $overrideCollation,
+        array &$warnings
+    ): string {
+        $trimmed = ltrim($rawSql);
+        if (!preg_match('/^(?:CREATE\s+(?:TABLE|DATABASE)|ALTER\s+(?:TABLE|DATABASE)|SET\s+NAMES|\/\*!\d+\s+SET\s+NAMES)\b/i', $trimmed)) {
+            return $rawSql;
+        }
+
+        $this->validateTargetCharsetAndCollation($overrideCharset, $overrideCollation, $capabilities);
+
+        $collations = isset($capabilities['collations']) && is_array($capabilities['collations']) ? $capabilities['collations'] : [];
+        $charsets = isset($capabilities['charsets']) && is_array($capabilities['charsets']) ? $capabilities['charsets'] : [];
+        $defaultCols = isset($capabilities['default_collation']) && is_array($capabilities['default_collation']) ? $capabilities['default_collation'] : [];
+
+        return $this->transformDdlOutsideLiteralsAndComments($rawSql, function (string $segment) use (
+            $collations,
+            $charsets,
+            $defaultCols,
+            $overrideCharset,
+            $overrideCollation,
+            &$warnings
+        ): string {
+            // 1. Explicit user override from Step 3 (keep SET NAMES utf8mb4 because database.sql stream is UTF-8 encoded)
+            if ($overrideCharset !== '') {
+                $segment = preg_replace('/(\b(?:DEFAULT\s+CHARSET|DEFAULT\s+CHARACTER\s+SET|CHARACTER\s+SET|CHARSET))(\s*=|\s+)[\'"]?[a-zA-Z0-9_]+[\'"]?/i', '${1}${2}' . $overrideCharset, $segment);
+            }
+
+            if ($overrideCollation !== '') {
+                $segment = preg_replace('/(\bCOLLATE)(\s*=|\s+)[\'"]?[a-zA-Z0-9_]+[\'"]?/i', '${1}${2}' . $overrideCollation, $segment);
+                return $segment;
+            }
+
+            // If user overrode charset without specifying collation, ensure existing COLLATE clauses are compatible with overrideCharset
+            if ($overrideCharset !== '' && !empty($collations) && preg_match_all('/\bCOLLATE(?:\s*=|\s+)\s*[\'"]?([a-zA-Z0-9_]+)[\'"]?/i', $segment, $ovMatches)) {
+                $csLower = strtolower($overrideCharset);
+                $targetCol = $defaultCols[$csLower] ?? '';
+                if ($targetCol === '') {
+                    foreach ($collations as $cName => $cCharset) {
+                        if ($cCharset === $csLower) {
+                            $targetCol = $cName;
+                            break;
+                        }
+                    }
+                }
+                if ($targetCol !== '') {
+                    foreach (array_unique($ovMatches[1]) as $origCol) {
+                        $origLower = strtolower($origCol);
+                        if (($collations[$origLower] ?? '') !== $csLower) {
+                            $segment = preg_replace('/(\bCOLLATE(?:\s*=|\s+)\s*[\'"]?)' . preg_quote($origCol, '/') . '([\'"]?)/i', '${1}' . $targetCol . '${2}', $segment);
+                            $warnings[] = "Adjusted collation '{$origCol}' to '{$targetCol}' to match selected charset '{$overrideCharset}'.";
+                        }
+                    }
+                }
+                return $segment;
+            }
+
+            // 2. Automatic smart compatibility mapping when destination does not support source collation/charset
+            if (!empty($charsets) && preg_match_all('/\b(?:DEFAULT\s+CHARSET|DEFAULT\s+CHARACTER\s+SET|CHARACTER\s+SET|CHARSET)(?:\s*=|\s+)\s*[\'"]?([a-zA-Z0-9_]+)[\'"]?/i', $segment, $csMatches)) {
+                foreach (array_unique($csMatches[1]) as $origCs) {
+                    $csLower = strtolower($origCs);
+                    if (empty($charsets[$csLower]) && $csLower === 'utf8mb3' && !empty($charsets['utf8'])) {
+                        $segment = preg_replace('/(\b(?:DEFAULT\s+CHARSET|DEFAULT\s+CHARACTER\s+SET|CHARACTER\s+SET|CHARSET)(?:\s*=|\s+)\s*[\'"]?)' . preg_quote($origCs, '/') . '([\'"]?)/i', '${1}utf8${2}', $segment);
+                    }
+                }
+            }
+
+            $exactMap = [
+                'utf8mb3_general_ci' => 'utf8_general_ci',
+                'utf8mb3_unicode_ci' => 'utf8_unicode_ci',
+                'utf8mb3_bin'        => 'utf8_bin',
+            ];
+            $approximateMap = [
+                'utf8mb4_0900_ai_ci'    => ['utf8mb4_unicode_ci'],
+                'utf8mb4_uca1400_ai_ci' => ['utf8mb4_unicode_ci'],
+                'utf8mb3_uca1400_ai_ci' => ['utf8mb3_unicode_ci', 'utf8_unicode_ci'],
+                'utf8_uca1400_ai_ci'    => ['utf8_unicode_ci', 'utf8mb3_unicode_ci'],
+            ];
+
+            if (!empty($collations) && preg_match_all('/\bCOLLATE(?:\s*=|\s+)\s*[\'"]?([a-zA-Z0-9_]+)[\'"]?/i', $segment, $cMatches)) {
+                foreach (array_unique($cMatches[1]) as $origCol) {
+                    $origLower = strtolower($origCol);
+                    if (isset($collations[$origLower])) {
+                        continue;
+                    }
+
+                    $replacement = null;
+                    if (isset($exactMap[$origLower]) && isset($collations[$exactMap[$origLower]])) {
+                        $replacement = $exactMap[$origLower];
+                    } elseif (isset($approximateMap[$origLower])) {
+                        foreach ((array) $approximateMap[$origLower] as $cand) {
+                            if (isset($collations[$cand])) {
+                                $replacement = $cand;
+                                break;
+                            }
+                        }
+                    }
+
+                    if ($replacement === null) {
+                        throw new \RuntimeException("Unsupported collation '{$origCol}' on destination server; select a compatible Target Collation in Step 3 before starting deployment.");
+                    }
+
+                    $segment = preg_replace('/(\bCOLLATE(?:\s*=|\s+)\s*[\'"]?)' . preg_quote($origCol, '/') . '([\'"]?)/i', '${1}' . $replacement . '${2}', $segment);
+                    $warnings[] = "Mapped unsupported collation '{$origCol}' to '{$replacement}' for destination compatibility.";
+                }
+            }
+
+            return $segment;
+        });
+    }
+
+    /**
+     * Apply a callback only to unquoted SQL segments, preserving string literals,
+     * backticked identifiers, and SQL comments verbatim.
+     */
+    private function transformDdlOutsideLiteralsAndComments(string $sql, callable $callback): string
+    {
+        $len = strlen($sql);
+        $out = '';
+        $buf = '';
+        $i = 0;
+
+        while ($i < $len) {
+            $ch = $sql[$i];
+            $next = ($i + 1 < $len) ? $sql[$i + 1] : '';
+
+            if ($ch === "'" || $ch === '"' || $ch === '`') {
+                if ($buf !== '') {
+                    $out .= $callback($buf);
+                    $buf = '';
+                }
+                $quote = $ch;
+                $start = $i;
+                $i++;
+                while ($i < $len) {
+                    $c = $sql[$i];
+                    if ($quote !== '`' && $c === '\\') {
+                        $i += 2;
+                        continue;
+                    }
+                    if ($c === $quote) {
+                        if ($i + 1 < $len && $sql[$i + 1] === $quote) {
+                            $i += 2;
+                            continue;
+                        }
+                        $i++;
+                        break;
+                    }
+                    $i++;
+                }
+                $out .= substr($sql, $start, $i - $start);
+                continue;
+            }
+
+            if (($ch === '-' && $next === '-') || $ch === '#') {
+                if ($buf !== '') {
+                    $out .= $callback($buf);
+                    $buf = '';
+                }
+                $start = $i;
+                $nl = strpos($sql, "\n", $i);
+                $i = ($nl === false) ? $len : ($nl + 1);
+                $out .= substr($sql, $start, $i - $start);
+                continue;
+            }
+
+            if ($ch === '/' && $next === '*' && ($i + 2 >= $len || $sql[$i + 2] !== '!')) {
+                if ($buf !== '') {
+                    $out .= $callback($buf);
+                    $buf = '';
+                }
+                $start = $i;
+                $end = strpos($sql, '*/', $i + 2);
+                $i = ($end === false) ? $len : ($end + 2);
+                $out .= substr($sql, $start, $i - $start);
+                continue;
+            }
+
+            $buf .= $ch;
+            $i++;
+        }
+
+        if ($buf !== '') {
+            $out .= $callback($buf);
+        }
+
+        return $out;
     }
 
     /**
@@ -838,7 +1295,7 @@ class WbmStandaloneInstaller
      */
     private function deployImportDb()
     {
-        $state = &$_SESSION['wbm_deploy_state'];
+        $state = $this->loadDeployState(true);
         if (!$state || empty($state['db_sql_path']) || !file_exists($state['db_sql_path'])) {
             throw new \RuntimeException("Database SQL dump missing from staging directory.");
         }
@@ -866,8 +1323,34 @@ class WbmStandaloneInstaller
             throw new \RuntimeException("Database connection failed: " . $this->sanitizeDbError($conn->connect_error));
         }
 
-        $conn->set_charset('utf8mb4');
+        $overrideCharset = preg_replace('/[^a-zA-Z0-9_]/', '', (string) ($dbCreds['charset'] ?? ''));
+        $overrideCollation = preg_replace('/[^a-zA-Z0-9_]/', '', (string) ($dbCreds['collation'] ?? ''));
+        $destCapabilities = $this->inspectDestinationCapabilities($conn);
+        $this->validateTargetCharsetAndCollation($overrideCharset, $overrideCollation, $destCapabilities);
+
+        // Keep connection charset utf8mb4 because exported database.sql is UTF-8 encoded;
+        // MySQL will then convert/validate incoming UTF-8 strings against the target column charset.
+        if (!@$conn->set_charset('utf8mb4')) {
+            @$conn->set_charset('utf8');
+        }
+
+        // Ensure strict SQL mode (both transactional and non-transactional engines) so unrepresentable characters fail explicitly instead of silently corrupting
+        $modeRes = $conn->query("SELECT @@SESSION.sql_mode");
+        $curMode = ($modeRes && ($mRow = $modeRes->fetch_row())) ? (string) $mRow[0] : '';
+        $modeAdditions = [];
+        if (stripos($curMode, 'STRICT_TRANS_TABLES') === false) {
+            $modeAdditions[] = 'STRICT_TRANS_TABLES';
+        }
+        if (stripos($curMode, 'STRICT_ALL_TABLES') === false) {
+            $modeAdditions[] = 'STRICT_ALL_TABLES';
+        }
+        if (!empty($modeAdditions)) {
+            $newMode = $curMode !== '' ? ($curMode . ',' . implode(',', $modeAdditions)) : implode(',', $modeAdditions);
+            @$conn->query("SET SESSION sql_mode = '" . $conn->real_escape_string($newMode) . "'");
+        }
+
         $conn->query("SET FOREIGN_KEY_CHECKS=0");
+        $ddlWarnings = [];
 
         $sqlPath = $state['db_sql_path'];
         $offset = (int) ($state['db_sql_offset'] ?? 0);
@@ -944,6 +1427,7 @@ class WbmStandaloneInstaller
                             $stmtToExecute = trim($currentStmt);
                             $currentStmt = '';
                             if ($stmtToExecute !== '' && !preg_match('/^-- WBM_TABLE_CREATION_END/i', $stmtToExecute)) {
+                                $stmtToExecute = $this->adaptSqlStatementForInstaller($stmtToExecute, $destCapabilities, $overrideCharset, $overrideCollation, $ddlWarnings);
                                 $res = $conn->query($stmtToExecute);
                                 if (!$res && $conn->errno) {
                                     throw new \RuntimeException("SQL execution error: " . $this->sanitizeDbError($conn->error));
@@ -966,6 +1450,7 @@ class WbmStandaloneInstaller
                 // Execute trailing statement if present
                 $stmtToExecute = trim($currentStmt);
                 if ($stmtToExecute !== '' && !preg_match('/^-- WBM_TABLE_CREATION_END/i', $stmtToExecute)) {
+                    $stmtToExecute = $this->adaptSqlStatementForInstaller($stmtToExecute, $destCapabilities, $overrideCharset, $overrideCollation, $ddlWarnings);
                     $res = $conn->query($stmtToExecute);
                     if (!$res && $conn->errno) {
                         throw new \RuntimeException("SQL execution error: " . $this->sanitizeDbError($conn->error));
@@ -985,9 +1470,15 @@ class WbmStandaloneInstaller
 
         $state['db_sql_offset'] = $currentOffset;
         $state['db_statements'] = $statementsRun;
+        if (!empty($ddlWarnings)) {
+            foreach (array_unique($ddlWarnings) as $dw) {
+                $this->logInstaller('WARNING', $dw);
+            }
+        }
 
         $pct = ($fileSize > 0) ? min(100, round(($currentOffset / $fileSize) * 100)) : 100;
         $overallProgress = 10 + round($pct * 0.4); // 10% to 50%
+        $this->saveDeployState($state);
 
         if ($done) {
             $this->logInstaller('INFO', "Database import completed ({$statementsRun} statements executed).");
@@ -1017,10 +1508,19 @@ class WbmStandaloneInstaller
      */
     private function deployExtractFiles(string $zipPath)
     {
-        $state = &$_SESSION['wbm_deploy_state'];
+        $state = $this->loadDeployState(true);
+        $stagingFilesDir = WBM_STAGING_DIR . DIRECTORY_SEPARATOR . 'files';
+        if (!file_exists($stagingFilesDir) && !@mkdir($stagingFilesDir, 0755, true)) {
+            throw new \RuntimeException('Failed to create standalone staging files directory.');
+        }
+
+        // Extraction already finished and staged files are being copied into place: continue that, never re-extract.
+        if (!empty($state['promote']) && is_array($state['promote'])) {
+            $this->deployPromoteFiles($state, realpath($stagingFilesDir) ?: $stagingFilesDir, null);
+            return;
+        }
 
         if (class_exists('WbmArchiveReader') && WbmArchiveReader::isWbmaFile($zipPath)) {
-            $targetBase = realpath(WBM_TARGET_DIR) ?: WBM_TARGET_DIR;
             $manifest = $state['manifest'] ?? null;
             $manifestHashes = [];
             $manifestRolling = [];
@@ -1035,41 +1535,40 @@ class WbmStandaloneInstaller
                 }
             }
             $wbmaCursor = isset($state['wbma_cursor']) && is_array($state['wbma_cursor']) ? $state['wbma_cursor'] : [];
-            $res = WbmArchiveReader::extractSlice($zipPath, $targetBase, $wbmaCursor, 5.0, [
+            $res = WbmArchiveReader::extractSlice($zipPath, $stagingFilesDir, $wbmaCursor, 5.0, [
                 'skip_regex'       => '/(?:^|\/)(?:wbm_backup_[a-f0-9_]+\.(?:zip|wbma)|wbm_installer_.*\.php|\.wbm_installer_done\.lock|\.(?:zip|wbma)\.part)$/i',
                 'manifest_hashes'  => $manifestHashes,
                 'manifest_rolling' => $manifestRolling,
             ]);
             if (empty($res['success'])) {
+                $this->logInstaller('ERROR', 'Staged .wbma extraction failed: ' . ($res['error'] ?? 'Unknown error') . '. Staging preserved.');
                 throw new \RuntimeException($res['error'] ?? 'Failed to extract .wbma archive.');
             }
             $state['wbma_cursor'] = $res['cursor'];
             $state['files_extracted'] = (int) ($res['cursor']['files_extracted'] ?? 0);
             $totalFiles = (int) ($res['cursor']['total_entries'] ?? 0);
             $isDone = !empty($res['done']);
-            $pct = (int) round($res['cursor']['progress_pct'] ?? ($isDone ? 100 : 0));
-            $overallProgress = 50 + round($pct * 0.4);
             if ($isDone) {
-                $this->logInstaller('INFO', "File extraction completed ({$state['files_extracted']} files deployed).");
-                echo json_encode([
-                    'success'    => true,
-                    'phase'      => 'extract_files',
-                    'done'       => true,
-                    'next_phase' => 'search_replace',
-                    'progress'   => 90,
-                    'message'    => "File extraction complete ({$state['files_extracted']} files deployed). Proceeding to database search & replace...",
-                ]);
-            } else {
-                $this->logInstaller('INFO', "File extraction slice progress: {$pct}% ({$state['files_extracted']}/{$totalFiles} files).");
-                echo json_encode([
-                    'success'    => true,
-                    'phase'      => 'extract_files',
-                    'done'       => false,
-                    'next_phase' => 'extract_files',
-                    'progress'   => $overallProgress,
-                    'message'    => "Extracting files ({$state['files_extracted']} of {$totalFiles} files, {$pct}%)...",
-                ]);
+                // Extraction finished. Copying every staged file into the site is a long, separate operation:
+                // run it as resumable time-budgeted slices so the UI sees real progress instead of one silent request.
+                $extractedList = is_array($res['cursor']['extracted_list'] ?? null) ? $res['cursor']['extracted_list'] : [];
+                $this->logInstaller('INFO', "File extraction completed ({$state['files_extracted']} files staged). Deploying staged files into place.");
+                $state['promote'] = ['index' => 0, 'promoted' => 0, 'started' => time()];
+                $this->deployPromoteFiles($state, $stagingFilesDir, $extractedList);
+                return;
             }
+            $this->saveDeployState($state);
+            $pct = (int) round($res['cursor']['progress_pct'] ?? 0);
+            $overallProgress = 50 + round($pct * 0.25); // extraction occupies 50-75%; deploying staged files 75-90%
+            $this->logInstaller('INFO', "File extraction slice progress: {$pct}% ({$state['files_extracted']}/{$totalFiles} files).");
+            echo json_encode([
+                'success'    => true,
+                'phase'      => 'extract_files',
+                'done'       => false,
+                'next_phase' => 'extract_files',
+                'progress'   => $overallProgress,
+                'message'    => "Extracting files ({$state['files_extracted']} of {$totalFiles} files, {$pct}%)...",
+            ]);
             return;
         }
 
@@ -1084,15 +1583,13 @@ class WbmStandaloneInstaller
 
         $cursor = (int) ($state['file_cursor'] ?? 0);
         $extractedCount = (int) ($state['files_extracted'] ?? 0);
+        $stagedList = is_array($state['staged_files_list'] ?? null) ? $state['staged_files_list'] : [];
 
         $startTime = microtime(true);
         $batchLimit = 150; // Extract in bounded batches
         $processedThisSlice = 0;
 
-        $targetBase = realpath(WBM_TARGET_DIR);
-        if (!$targetBase) {
-            $targetBase = WBM_TARGET_DIR;
-        }
+        $targetBase = realpath($stagingFilesDir) ?: $stagingFilesDir;
 
         while ($cursor < $totalEntries && $processedThisSlice < $batchLimit && (microtime(true) - $startTime) < 5.0) {
             $entry = $entries[$cursor];
@@ -1112,7 +1609,8 @@ class WbmStandaloneInstaller
                 strpos($relPath, '/') === 0 ||
                 strpos($relPath, '\\') === 0
             ) {
-                continue; // Skip dangerous entries
+                $zip->close();
+                throw new \RuntimeException("Security violation: rejected unsafe archive entry path `{$relPath}`.");
             }
 
             $destFilePath = $targetBase . DIRECTORY_SEPARATOR . str_replace(['/', '\\'], DIRECTORY_SEPARATOR, $relPath);
@@ -1166,44 +1664,52 @@ class WbmStandaloneInstaller
                 throw new \RuntimeException("Manifest entry `{$relPath}` is missing a valid SHA-256 checksum.");
             }
 
-            // Stream extract from zip to a staging temporary file to ensure no unverified file is written to live destination
+            // Stream extract from zip into staging directory with byte & SHA-256 verification
             $stream = $zip->getStream($relPath);
             if (!$stream) {
+                $zip->close();
                 throw new \RuntimeException("Cannot open stream for archive entry `{$relPath}`.");
             }
 
-            $tmpDest = $destFilePath . '.wbm_tmp_' . bin2hex(random_bytes(4));
-            $outFp = @fopen($tmpDest, 'wb');
+            $outFp = @fopen($destFilePath, 'wb');
             if (!$outFp) {
                 fclose($stream);
-                throw new \RuntimeException("Cannot open destination path for writing: `{$relPath}`.");
+                $zip->close();
+                throw new \RuntimeException("Cannot open staging path for writing: `{$relPath}`.");
             }
 
             $hashCtx = hash_init('sha256');
+            $copiedBytes = 0;
+            $writeError = false;
             while (!feof($stream)) {
                 $chunk = fread($stream, 65536);
-                if ($chunk !== false && strlen($chunk) > 0) {
-                    fwrite($outFp, $chunk);
+                if ($chunk === false) {
+                    $writeError = true;
+                    break;
+                }
+                if ($chunk !== '') {
+                    $len = strlen($chunk);
+                    $written = @fwrite($outFp, $chunk);
+                    if ($written === false || $written < $len) {
+                        $writeError = true;
+                        break;
+                    }
+                    $copiedBytes += $written;
                     hash_update($hashCtx, $chunk);
                 }
             }
             fclose($outFp);
             fclose($stream);
 
+            $actualDiskSize = @filesize($destFilePath);
             $actualHash = hash_final($hashCtx);
-            if ($actualHash !== strtolower($expectedHash)) {
-                @unlink($tmpDest);
-                throw new \RuntimeException("Integrity failure: checksum mismatch for `{$relPath}`. Expected {$expectedHash}, computed {$actualHash}.");
+            if ($writeError || $actualDiskSize === false || (int) $actualDiskSize !== $copiedBytes || $actualHash !== strtolower($expectedHash)) {
+                @unlink($destFilePath);
+                $zip->close();
+                throw new \RuntimeException("Integrity or write failure for staged file `{$relPath}`.");
             }
 
-            // Integrity verified - atomically move verified file to live destination
-            if (file_exists($destFilePath)) {
-                @unlink($destFilePath);
-            }
-            if (!@rename($tmpDest, $destFilePath)) {
-                @copy($tmpDest, $destFilePath);
-                @unlink($tmpDest);
-            }
+            $stagedList[] = str_replace('\\', '/', ltrim($relPath, '/\\'));
             $extractedCount++;
         }
 
@@ -1211,32 +1717,192 @@ class WbmStandaloneInstaller
 
         $state['file_cursor'] = $cursor;
         $state['files_extracted'] = $extractedCount;
+        $state['staged_files_list'] = $stagedList;
 
         $isDone = ($cursor >= $totalEntries);
+        if ($isDone) {
+            $this->logInstaller('INFO', "File extraction completed ({$extractedCount} files staged). Deploying staged files into place.");
+            $state['promote'] = ['index' => 0, 'promoted' => 0, 'started' => time()];
+            $this->deployPromoteFiles($state, $targetBase, $stagedList);
+            return;
+        }
+        $this->saveDeployState($state);
         $pct = ($totalEntries > 0) ? min(100, round(($cursor / $totalEntries) * 100)) : 100;
-        $overallProgress = 50 + round($pct * 0.4); // 50% to 90%
+        $overallProgress = 50 + round($pct * 0.25); // extraction occupies 50-75%; deploying staged files 75-90%
+
+        $this->logInstaller('INFO', "File extraction slice progress: {$pct}% ({$cursor}/{$totalEntries} entries staged).");
+        echo json_encode([
+            'success'    => true,
+            'phase'      => 'extract_files',
+            'done'       => false,
+            'next_phase' => 'extract_files',
+            'progress'   => $overallProgress,
+            'message'    => "Staging files ({$cursor} of {$totalEntries} entries, {$pct}%)...",
+        ]);
+    }
+
+    /**
+     * Copy staged files into the destination in time-budgeted slices (resumable via $state['promote']),
+     * persisting and returning real progress after every slice.
+     *
+     * @param array|null $list Staged relative paths; null resumes from the list stored in the deploy state.
+     */
+    /** @var float Seconds a single promotion slice may run before it reports progress and yields. */
+    private $promoteBudgetSeconds = 5.0;
+
+    private function deployPromoteFiles(array &$state, string $stagingBase, ?array $list): void
+    {
+        if ($list === null) {
+            $list = is_array($state['wbma_cursor']['extracted_list'] ?? null)
+                ? $state['wbma_cursor']['extracted_list']
+                : (is_array($state['staged_files_list'] ?? null) ? $state['staged_files_list'] : []);
+        }
+        $promo = is_array($state['promote'] ?? null) ? $state['promote'] : ['index' => 0, 'promoted' => 0, 'started' => time()];
+        $total = count($list);
+        if (isset($promo['total']) && (int) $promo['total'] !== $total) {
+            // Never report a half-finished deployment as complete because the persisted list is missing or changed
+            throw new \RuntimeException('Staged file list is missing or changed; cannot safely resume file deployment. Staging preserved.');
+        }
+        $promo['total'] = $total;
+        $index = (int) ($promo['index'] ?? 0);
+        $next = $index;
+
+        $promotedNow = $this->promoteStagedFiles($stagingBase, $list, $state, $index, microtime(true) + $this->promoteBudgetSeconds, $next);
+        $promo['promoted'] = (int) ($promo['promoted'] ?? 0) + $promotedNow;
+        $promo['index'] = $next;
+        $elapsed = max(0, time() - (int) ($promo['started'] ?? time()));
+        $isDone = ($next >= $total);
 
         if ($isDone) {
-            $this->logInstaller('INFO', "File extraction completed ({$extractedCount} files deployed).");
+            $state['files_promoted'] = (int) $promo['promoted'];
+            unset($state['promote']);
+            $state['activity'] = ['phase' => 'extract_files', 'step' => 'promote_files', 'label' => 'Deploying files into place', 'processed' => $total, 'total' => $total, 'updated' => time(), 'complete' => true];
+            $this->saveDeployState($state);
+            $this->logInstaller('INFO', "Deployed staged files into place ({$state['files_promoted']} files copied in {$elapsed}s).");
             echo json_encode([
                 'success'    => true,
                 'phase'      => 'extract_files',
                 'done'       => true,
                 'next_phase' => 'search_replace',
                 'progress'   => 90,
-                'message'    => "File extraction complete ({$extractedCount} files deployed). Proceeding to database search & replace...",
+                'message'    => "File extraction complete ({$state['files_promoted']} files deployed). Proceeding to database search & replace...",
             ]);
-        } else {
-            $this->logInstaller('INFO', "File extraction slice progress: {$pct}% ({$cursor}/{$totalEntries} entries).");
-            echo json_encode([
-                'success'    => true,
-                'phase'      => 'extract_files',
-                'done'       => false,
-                'next_phase' => 'extract_files',
-                'progress'   => $overallProgress,
-                'message'    => "Extracting files ({$cursor} of {$totalEntries} entries, {$pct}%)...",
-            ]);
+            return;
         }
+
+        $state['promote'] = $promo;
+        $pct = ($total > 0) ? (int) floor(($next / $total) * 100) : 100;
+        $state['activity'] = ['phase' => 'extract_files', 'step' => 'promote_files', 'label' => 'Deploying files into place', 'processed' => $next, 'total' => $total, 'started' => (int) $promo['started'], 'updated' => time(), 'complete' => false];
+        $this->saveDeployState($state);
+        $this->logInstaller('INFO', "Deploying staged files into place: {$next}/{$total} ({$pct}%, {$elapsed}s elapsed).");
+        echo json_encode([
+            'success'      => true,
+            'phase'        => 'extract_files',
+            'done'         => false,
+            'next_phase'   => 'extract_files',
+            'progress'     => 75 + (int) round(($total > 0 ? $next / $total : 1) * 15),
+            'message'      => "Extraction complete. Deploying files into the site directory ({$next} of {$total} files, {$pct}%, {$elapsed}s elapsed)...",
+            'step'         => 'promote_files',
+            'step_label'   => 'Deploying files into place',
+            'processed'    => $next,
+            'total'        => $total,
+            'elapsed_s'    => $elapsed,
+        ]);
+    }
+
+    /**
+     * Promote validated files from staging into WBM_TARGET_DIR with explicit failure detection.
+     */
+    private function promoteStagedFiles(string $stagingBase, array $relativePaths, array &$state, int $startIndex = 0, ?float $deadline = null, ?int &$nextIndex = null): int
+    {
+        $destBase = realpath(WBM_TARGET_DIR) ?: WBM_TARGET_DIR;
+        $destNormRoot = rtrim(str_replace('\\', '/', $destBase), '/') . '/';
+        $promotedCount = 0;
+        $relativePaths = array_values($relativePaths);
+        $totalPaths = count($relativePaths);
+        $nextIndex = $totalPaths;
+
+        for ($idx = max(0, $startIndex); $idx < $totalPaths; $idx++) {
+            // Optional time budget: stop between files (always after at least one file) so the caller can report progress and resume
+            if ($deadline !== null && $idx > $startIndex && microtime(true) >= $deadline) {
+                $nextIndex = $idx;
+                return $promotedCount;
+            }
+            $rel = $relativePaths[$idx];
+            $cleanRel = ltrim(str_replace('\\', '/', (string) $rel), '/');
+            if ($cleanRel === '' || $cleanRel === 'database.sql' || $cleanRel === 'manifest.json') {
+                continue;
+            }
+            if (strpos($cleanRel, '..') !== false || strpos($cleanRel, "\0") !== false) {
+                throw new \RuntimeException("Unsafe staged relative path `{$cleanRel}`. Staging preserved.");
+            }
+
+            $baseName = basename($cleanRel);
+            if (preg_match('/^(?:wbm_backup_[a-f0-9_]+\.(?:zip|wbma)|wbm_installer_.*\.php|\.wbm_.*)$/i', $baseName)) {
+                continue;
+            }
+
+            $srcPath = $stagingBase . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $cleanRel);
+            $dstPath = $destBase . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $cleanRel);
+
+            $dstNorm = str_replace('\\', '/', $dstPath);
+            if (strpos($dstNorm, $destNormRoot) !== 0) {
+                throw new \RuntimeException("Destination path escapes target root: `{$cleanRel}`. Staging preserved.");
+            }
+
+            if (!file_exists($srcPath) || is_link($srcPath)) {
+                $state['partial_files'] = ($promotedCount > 0);
+                $this->saveDeployState($state);
+                throw new \RuntimeException("Staged source missing or symlinked for `{$cleanRel}` after {$promotedCount} promoted files. Staging preserved.");
+            }
+
+            if (is_link($dstPath)) {
+                $state['partial_files'] = ($promotedCount > 0);
+                $this->saveDeployState($state);
+                throw new \RuntimeException("Refusing to overwrite symlink target `{$cleanRel}` after {$promotedCount} promoted files. Staging preserved.");
+            }
+
+            $parentDir = dirname($dstPath);
+            if (!file_exists($parentDir) && !@mkdir($parentDir, 0755, true)) {
+                $state['partial_files'] = ($promotedCount > 0);
+                $this->saveDeployState($state);
+                throw new \RuntimeException("Failed to create destination directory for `{$cleanRel}` after {$promotedCount} promoted files. Staging preserved.");
+            }
+
+            $srcSize = @filesize($srcPath);
+            $tmpDest = $dstPath . '.wbm_tmp_' . bin2hex(random_bytes(4));
+            $copiedTmp = @copy($srcPath, $tmpDest);
+            $tmpSize = $copiedTmp ? @filesize($tmpDest) : false;
+            if (!$copiedTmp || $srcSize === false || $tmpSize === false || (int) $tmpSize !== (int) $srcSize) {
+                @unlink($tmpDest);
+                $state['partial_files'] = ($promotedCount > 0);
+                $this->saveDeployState($state);
+                throw new \RuntimeException("Failed to stage-copy destination file `{$cleanRel}` after {$promotedCount} promoted files. Staging preserved.");
+            }
+
+            if (file_exists($dstPath) && !@unlink($dstPath)) {
+                if (!@rename($tmpDest, $dstPath) && !@copy($tmpDest, $dstPath)) {
+                    @unlink($tmpDest);
+                    $state['partial_files'] = ($promotedCount > 0);
+                    $this->saveDeployState($state);
+                    throw new \RuntimeException("Failed to replace destination file `{$cleanRel}` after {$promotedCount} promoted files. Staging preserved.");
+                }
+                @unlink($tmpDest);
+            } elseif (!@rename($tmpDest, $dstPath)) {
+                $copiedDirect = @copy($tmpDest, $dstPath);
+                $dstSize = $copiedDirect ? @filesize($dstPath) : false;
+                @unlink($tmpDest);
+                if (!$copiedDirect || $dstSize === false || (int) $dstSize !== (int) $srcSize) {
+                    $state['partial_files'] = ($promotedCount > 0);
+                    $this->saveDeployState($state);
+                    throw new \RuntimeException("Failed to promote destination file `{$cleanRel}` after {$promotedCount} promoted files. Staging preserved.");
+                }
+            }
+
+            $promotedCount++;
+        }
+
+        return $promotedCount;
     }
 
     /**
@@ -1244,7 +1910,7 @@ class WbmStandaloneInstaller
      */
     private function deployConfigureWp()
     {
-        $state = &$_SESSION['wbm_deploy_state'];
+        $state = $this->loadDeployState(true);
         $creds = $state['db_creds'];
         $wpConfigPath = WBM_TARGET_DIR . DIRECTORY_SEPARATOR . 'wp-config.php';
 
@@ -1267,23 +1933,56 @@ class WbmStandaloneInstaller
         ];
 
         if (file_exists($wpConfigPath)) {
-            $content = file_get_contents($wpConfigPath);
-
-            // Replace database constants safely
-            $content = preg_replace("/define\s*\(\s*['\"]DB_NAME['\"]\s*,\s*['\"].*?['\"]\s*\);/", "define( 'DB_NAME', " . var_export($name, true) . " );", $content);
-            $content = preg_replace("/define\s*\(\s*['\"]DB_USER['\"]\s*,\s*['\"].*?['\"]\s*\);/", "define( 'DB_USER', " . var_export($user, true) . " );", $content);
-            $content = preg_replace("/define\s*\(\s*['\"]DB_PASSWORD['\"]\s*,\s*['\"].*?['\"]\s*\);/", "define( 'DB_PASSWORD', " . var_export($pass, true) . " );", $content);
-            $content = preg_replace("/define\s*\(\s*['\"]DB_HOST['\"]\s*,\s*['\"].*?['\"]\s*\);/", "define( 'DB_HOST', " . var_export($host, true) . " );", $content);
-
-            // Replace table prefix
-            $content = preg_replace('/\$table_prefix\s*=\s*[\'"].*?[\'"]\s*;/', '$table_prefix = ' . var_export($prefix, true) . ';', $content);
-
-            // Update auth keys/salts if defined
-            foreach ($salts as $key => $saltVal) {
-                $content = preg_replace("/define\s*\(\s*['\"]{$key}['\"]\s*,\s*['\"].*?['\"]\s*\);/", "define( '{$key}', " . var_export($saltVal, true) . " );", $content);
+            $content = @file_get_contents($wpConfigPath);
+            if ($content === false) {
+                throw new \RuntimeException('Failed to read existing wp-config.php.');
             }
 
-            file_put_contents($wpConfigPath, $content, LOCK_EX);
+            $requiredDefines = [
+                'DB_NAME'     => (string) $name,
+                'DB_USER'     => (string) $user,
+                'DB_PASSWORD' => (string) $pass,
+                'DB_HOST'     => (string) $host,
+            ];
+            $optionalDefines = [
+                'DB_CHARSET' => !empty($creds['charset']) ? (string) $creds['charset'] : 'utf8mb4',
+                'DB_COLLATE' => !empty($creds['collation']) ? (string) $creds['collation'] : '',
+            ];
+
+            $content = $this->transformWpConfigContents(
+                $content,
+                $requiredDefines,
+                (string) $prefix,
+                $optionalDefines,
+                !empty($creds['charset']) || !empty($creds['collation'])
+            );
+
+            // Preserve existing authentication keys/salts; insert only if missing from wp-config.php
+            $parsedAfter = $this->inspectWpConfigTokens($content);
+            $missingSalts = [];
+            foreach ($salts as $saltKey => $saltVal) {
+                if (empty($parsedAfter['constants'][$saltKey])) {
+                    $missingSalts[] = 'define( ' . var_export($saltKey, true) . ', ' . var_export($saltVal, true) . ' );';
+                }
+            }
+            if (!empty($missingSalts)) {
+                $saltBlock = implode("\n", $missingSalts);
+                if (strpos($content, "/* That's all, stop editing!") !== false) {
+                    $content = str_replace("/* That's all, stop editing!", $saltBlock . "\n/* That's all, stop editing!", $content);
+                } else {
+                    $content = rtrim($content) . "\n" . $saltBlock . "\n";
+                }
+            }
+
+            // Structurally verify written values before persisting (reports key names only, never secrets)
+            $this->verifyWpConfigValues($content, $requiredDefines, (string) $prefix);
+            foreach ($this->wpConfigWarnings as $cfgWarning) {
+                $this->logInstaller('WARNING', 'wp-config.php: ' . $cfgWarning);
+            }
+
+            if (@file_put_contents($wpConfigPath, $content, LOCK_EX) === false) {
+                throw new \RuntimeException('Failed to write updated wp-config.php.');
+            }
         } else {
             // Generate clean standard wp-config.php
             $newConfig = "<?php\n/**\n * WordPress Base Configuration generated by WP Backup & Migrator Standalone Installer\n */\n\n";
@@ -1291,8 +1990,10 @@ class WbmStandaloneInstaller
             $newConfig .= "define( 'DB_USER', " . var_export($user, true) . " );\n";
             $newConfig .= "define( 'DB_PASSWORD', " . var_export($pass, true) . " );\n";
             $newConfig .= "define( 'DB_HOST', " . var_export($host, true) . " );\n";
-            $newConfig .= "define( 'DB_CHARSET', 'utf8mb4' );\n";
-            $newConfig .= "define( 'DB_COLLATE', '' );\n\n";
+            $cfgCharset = !empty($creds['charset']) ? (string) $creds['charset'] : 'utf8mb4';
+            $cfgCollate = !empty($creds['collation']) ? (string) $creds['collation'] : '';
+            $newConfig .= "define( 'DB_CHARSET', " . var_export($cfgCharset, true) . " );\n";
+            $newConfig .= "define( 'DB_COLLATE', " . var_export($cfgCollate, true) . " );\n\n";
 
             foreach ($salts as $key => $saltVal) {
                 $newConfig .= "define( '{$key}', " . var_export($saltVal, true) . " );\n";
@@ -1302,7 +2003,9 @@ class WbmStandaloneInstaller
             $newConfig .= "if ( ! defined( 'ABSPATH' ) ) {\n\tdefine( 'ABSPATH', __DIR__ . '/' );\n}\n\n";
             $newConfig .= "require_once ABSPATH . 'wp-settings.php';\n";
 
-            file_put_contents($wpConfigPath, $newConfig, LOCK_EX);
+            if (@file_put_contents($wpConfigPath, $newConfig, LOCK_EX) === false) {
+                throw new \RuntimeException('Failed to create wp-config.php.');
+            }
         }
 
         // Update or generate .htaccess for destination subpath
@@ -1347,7 +2050,7 @@ class WbmStandaloneInstaller
             // Non-critical option update
         }
 
-        $this->logInstaller('INFO', 'wp-config.php generated/updated with fresh authentication salts.');
+        $this->logInstaller('INFO', 'wp-config.php generated/updated successfully.');
 
         echo json_encode([
             'success'    => true,
@@ -1355,8 +2058,417 @@ class WbmStandaloneInstaller
             'done'       => true,
             'next_phase' => 'verify_migration',
             'progress'   => 96,
-            'message'    => 'WordPress configuration generated with fresh authentication salts. Running migration verification checks...',
+            'message'    => 'WordPress configuration updated. Running migration verification checks...',
         ]);
+    }
+
+    /**
+     * Decode a PHP single- or double-quoted string literal token.
+     */
+    private function decodePhpStringLiteral(string $tokenText): string
+    {
+        if (strlen($tokenText) < 2) {
+            return '';
+        }
+        $quote = $tokenText[0];
+        $inner = substr($tokenText, 1, -1);
+        if ($quote === "'") {
+            return str_replace(["\\\\", "\\'"], ["\\", "'"], $inner);
+        }
+        return stripcslashes($inner);
+    }
+
+    /**
+     * Tokenize wp-config.php to locate top-level unconditional vs conditional/scoped
+     * define() statements and $table_prefix assignments with exact byte offsets.
+     */
+    private function inspectWpConfigTokens(string $src): array
+    {
+        if (!function_exists('token_get_all')) {
+            throw new \RuntimeException('PHP tokenizer extension is required to safely transform wp-config.php.');
+        }
+
+        $tokens = token_get_all($src);
+        $count = count($tokens);
+        $offsets = [];
+        $pos = 0;
+        for ($i = 0; $i < $count; $i++) {
+            $offsets[$i] = $pos;
+            $pos += strlen(is_array($tokens[$i]) ? $tokens[$i][1] : $tokens[$i]);
+        }
+
+        $nextSig = static function (int $idx) use ($tokens, $count): int {
+            for ($j = $idx + 1; $j < $count; $j++) {
+                if (is_array($tokens[$j]) && in_array($tokens[$j][0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
+                    continue;
+                }
+                return $j;
+            }
+            return -1;
+        };
+
+        $prevSig = static function (int $idx) use ($tokens): int {
+            for ($j = $idx - 1; $j >= 0; $j--) {
+                if (is_array($tokens[$j]) && in_array($tokens[$j][0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
+                    continue;
+                }
+                return $j;
+            }
+            return -1;
+        };
+
+        $constants = [];
+        $tablePrefixes = [];
+        $hasDynamicDefine = false;
+
+        $braceDepth = 0;
+        $colonDepth = 0;
+        $bracelessStmt = false;
+
+        for ($i = 0; $i < $count; $i++) {
+            $tok = $tokens[$i];
+            $id = is_array($tok) ? $tok[0] : null;
+            $text = is_array($tok) ? $tok[1] : $tok;
+
+            if ($id === T_WHITESPACE || $id === T_COMMENT || $id === T_DOC_COMMENT) {
+                continue;
+            }
+
+            if ($text === '{' || $id === T_CURLY_OPEN || $id === T_DOLLAR_OPEN_CURLY_BRACES) {
+                $braceDepth++;
+                continue;
+            }
+            if ($text === '}') {
+                $braceDepth = max(0, $braceDepth - 1);
+                continue;
+            }
+            if (in_array($id, [T_ENDIF, T_ENDWHILE, T_ENDFOR, T_ENDFOREACH, T_ENDSWITCH], true)) {
+                $colonDepth = max(0, $colonDepth - 1);
+                continue;
+            }
+            if ($text === ';') {
+                if ($bracelessStmt) {
+                    $bracelessStmt = false;
+                }
+                continue;
+            }
+
+            // Detect control-flow headers to distinguish conditional/colon/braceless scopes
+            if (in_array($id, [T_IF, T_ELSEIF, T_WHILE, T_FOR, T_FOREACH, T_SWITCH], true)) {
+                $openP = $nextSig($i);
+                if ($openP !== -1 && (!is_array($tokens[$openP]) && $tokens[$openP] === '(')) {
+                    $pDepth = 0;
+                    $k = $openP;
+                    for (; $k < $count; $k++) {
+                        $tStr = is_array($tokens[$k]) ? $tokens[$k][1] : $tokens[$k];
+                        if ($tStr === '(') {
+                            $pDepth++;
+                        } elseif ($tStr === ')') {
+                            $pDepth--;
+                            if ($pDepth === 0) {
+                                break;
+                            }
+                        }
+                    }
+                    $afterCond = $nextSig($k);
+                    if ($afterCond !== -1) {
+                        $acText = is_array($tokens[$afterCond]) ? $tokens[$afterCond][1] : $tokens[$afterCond];
+                        if ($acText === ':') {
+                            $colonDepth++;
+                        } elseif ($acText !== '{') {
+                            $bracelessStmt = true;
+                        }
+                    }
+                }
+                continue;
+            }
+            if ($id === T_ELSE) {
+                $afterElse = $nextSig($i);
+                if ($afterElse !== -1) {
+                    $aeTok = $tokens[$afterElse];
+                    $aeId = is_array($aeTok) ? $aeTok[0] : null;
+                    $aeText = is_array($aeTok) ? $aeTok[1] : $aeTok;
+                    if ($aeText === ':') {
+                        $colonDepth++;
+                    } elseif ($aeText !== '{' && $aeId !== T_IF) {
+                        $bracelessStmt = true;
+                    }
+                }
+                continue;
+            }
+
+            $isUnconditional = ($braceDepth === 0 && $colonDepth === 0 && !$bracelessStmt);
+
+            // Detect define( ... );
+            if ($id === T_STRING && strtolower($text) === 'define') {
+                $pIdx = $prevSig($i);
+                $pId = ($pIdx !== -1 && is_array($tokens[$pIdx])) ? $tokens[$pIdx][0] : null;
+                if (in_array($pId, [T_OBJECT_OPERATOR, T_DOUBLE_COLON, T_NEW, T_FUNCTION, T_CONST], true)) {
+                    continue;
+                }
+                $openIdx = $nextSig($i);
+                if ($openIdx === -1 || is_array($tokens[$openIdx]) || $tokens[$openIdx] !== '(') {
+                    continue;
+                }
+
+                $args = [[]];
+                $argIndex = 0;
+                $pDepth = 0;
+                $closeIdx = -1;
+                for ($k = $openIdx; $k < $count; $k++) {
+                    $t = $tokens[$k];
+                    $tid = is_array($t) ? $t[0] : null;
+                    $tstr = is_array($t) ? $t[1] : $t;
+                    if ($tid === T_WHITESPACE || $tid === T_COMMENT || $tid === T_DOC_COMMENT) {
+                        continue;
+                    }
+                    if ($tstr === '(') {
+                        $pDepth++;
+                        if ($pDepth === 1) {
+                            continue;
+                        }
+                    } elseif ($tstr === ')') {
+                        $pDepth--;
+                        if ($pDepth === 0) {
+                            $closeIdx = $k;
+                            break;
+                        }
+                    } elseif ($tstr === ',' && $pDepth === 1) {
+                        $argIndex++;
+                        $args[$argIndex] = [];
+                        continue;
+                    }
+                    if ($pDepth >= 1) {
+                        $args[$argIndex][] = $t;
+                    }
+                }
+
+                if ($closeIdx === -1) {
+                    continue;
+                }
+                $semiIdx = $nextSig($closeIdx);
+                if ($semiIdx === -1 || is_array($tokens[$semiIdx]) || $tokens[$semiIdx] !== ';') {
+                    continue;
+                }
+
+                $arg0 = $args[0] ?? [];
+                $arg1 = $args[1] ?? [];
+                if (count($arg0) === 1 && is_array($arg0[0]) && $arg0[0][0] === T_CONSTANT_ENCAPSED_STRING) {
+                    $constName = $this->decodePhpStringLiteral($arg0[0][1]);
+                    $isLiteral = (count($arg1) === 1 && is_array($arg1[0]) && $arg1[0][0] === T_CONSTANT_ENCAPSED_STRING);
+                    $litVal = $isLiteral ? $this->decodePhpStringLiteral($arg1[0][1]) : null;
+                    $constants[$constName][] = [
+                        'start'         => $offsets[$i],
+                        'end'           => $offsets[$semiIdx] + 1,
+                        'unconditional' => $isUnconditional,
+                        'is_literal'    => $isLiteral,
+                        'literal_value' => $litVal,
+                    ];
+                } elseif ($isUnconditional) {
+                    $hasDynamicDefine = true;
+                }
+
+                $i = $semiIdx;
+                if ($bracelessStmt) {
+                    $bracelessStmt = false;
+                }
+                continue;
+            }
+
+            // Detect $table_prefix = <expr>;
+            if ($id === T_VARIABLE && $text === '$table_prefix') {
+                $eqIdx = $nextSig($i);
+                if ($eqIdx !== -1 && !is_array($tokens[$eqIdx]) && $tokens[$eqIdx] === '=') {
+                    $rhsSig = [];
+                    $pD = 0;
+                    $bD = 0;
+                    $semiIdx = -1;
+                    for ($k = $eqIdx + 1; $k < $count; $k++) {
+                        $t = $tokens[$k];
+                        $tid = is_array($t) ? $t[0] : null;
+                        $tstr = is_array($t) ? $t[1] : $t;
+                        if ($tid === T_WHITESPACE || $tid === T_COMMENT || $tid === T_DOC_COMMENT) {
+                            continue;
+                        }
+                        if ($tstr === '(') {
+                            $pD++;
+                        } elseif ($tstr === ')') {
+                            $pD = max(0, $pD - 1);
+                        } elseif ($tstr === '[') {
+                            $bD++;
+                        } elseif ($tstr === ']') {
+                            $bD = max(0, $bD - 1);
+                        } elseif ($tstr === ';' && $pD === 0 && $bD === 0) {
+                            $semiIdx = $k;
+                            break;
+                        }
+                        $rhsSig[] = $t;
+                    }
+                    if ($semiIdx !== -1) {
+                        $isLiteral = (count($rhsSig) === 1 && is_array($rhsSig[0]) && $rhsSig[0][0] === T_CONSTANT_ENCAPSED_STRING);
+                        $litVal = $isLiteral ? $this->decodePhpStringLiteral($rhsSig[0][1]) : null;
+                        $tablePrefixes[] = [
+                            'start'         => $offsets[$i],
+                            'end'           => $offsets[$semiIdx] + 1,
+                            'unconditional' => $isUnconditional,
+                            'is_literal'    => $isLiteral,
+                            'literal_value' => $litVal,
+                        ];
+                        $i = $semiIdx;
+                        if ($bracelessStmt) {
+                            $bracelessStmt = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        return [
+            'constants'          => $constants,
+            'table_prefix'       => $tablePrefixes,
+            'has_dynamic_define' => $hasDynamicDefine,
+        ];
+    }
+
+    /**
+     * Safely transform literal and dynamic DB configuration in an existing wp-config.php.
+     */
+    /** @var string[] Non-fatal wp-config findings from the last transform/verify (keys only, never values). */
+    private $wpConfigWarnings = [];
+
+    private function transformWpConfigContents(
+        string $src,
+        array $requiredDefines,
+        string $tablePrefix,
+        array $optionalDefines = [],
+        bool $insertOptionalIfMissing = false
+    ): string {
+        $this->wpConfigWarnings = [];
+        $parsed = $this->inspectWpConfigTokens($src);
+        $constants = $parsed['constants'];
+        $edits = [];
+        $missingOptional = [];
+
+        $processList = function (string $label, array $occurrences, string $replacementCode, bool $required) use (&$edits): bool {
+            $unconditional = [];
+            foreach ($occurrences as $occ) {
+                if (empty($occ['unconditional'])) {
+                    throw new \RuntimeException("Cannot safely transform wp-config.php: '{$label}' is defined inside a conditional branch or scoped block.");
+                }
+                $unconditional[] = $occ;
+            }
+
+            if (empty($unconditional)) {
+                if ($required) {
+                    throw new \RuntimeException("Cannot safely transform wp-config.php: required definition for '{$label}' was not found.");
+                }
+                return false;
+            }
+
+            if (count($unconditional) > 1) {
+                // Duplicate definitions. PHP honours only the FIRST executed define()/assignment, so replacing the
+                // first one fully fixes the effective value (this is the known failure where an earlier WBM run
+                // appended literals after a dynamic original). Nothing marks later literals as WBM-generated, so
+                // they are NEVER deleted (they may be user-authored); they are inert and only reported by key.
+                // A later non-literal duplicate has unknowable semantics, so fail closed.
+                for ($d = 1; $d < count($unconditional); $d++) {
+                    if (empty($unconditional[$d]['is_literal'])) {
+                        throw new \RuntimeException("Cannot safely transform wp-config.php: multiple competing definitions found for '{$label}'.");
+                    }
+                }
+                $this->wpConfigWarnings[] = "{$label}: " . (count($unconditional) - 1) . ' shadowed duplicate definition(s) left in place (inert, not removed because their origin cannot be established)';
+            }
+
+            $edits[] = [
+                'start'       => $unconditional[0]['start'],
+                'end'         => $unconditional[0]['end'],
+                'replacement' => $replacementCode,
+                'trim_eol'    => false,
+            ];
+            return true;
+        };
+
+        foreach ($requiredDefines as $constName => $val) {
+            $code = 'define( ' . var_export($constName, true) . ', ' . var_export($val, true) . ' );';
+            $processList($constName, $constants[$constName] ?? [], $code, true);
+        }
+
+        foreach ($optionalDefines as $constName => $val) {
+            $code = 'define( ' . var_export($constName, true) . ', ' . var_export($val, true) . ' );';
+            $found = $processList($constName, $constants[$constName] ?? [], $code, false);
+            if (!$found && $insertOptionalIfMissing) {
+                $missingOptional[] = $code;
+            }
+        }
+
+        $prefixCode = '$table_prefix = ' . var_export($tablePrefix, true) . ';';
+        $processList('$table_prefix', $parsed['table_prefix'] ?? [], $prefixCode, true);
+
+        // Apply edits in reverse byte-offset order so earlier offsets never shift
+        usort($edits, static function (array $a, array $b): int {
+            return $b['start'] <=> $a['start'];
+        });
+
+        $updated = $src;
+        foreach ($edits as $edit) {
+            $end = $edit['end'];
+            if (!empty($edit['trim_eol'])) {
+                if (substr($updated, $end, 2) === "\r\n") {
+                    $end += 2;
+                } elseif (substr($updated, $end, 1) === "\n") {
+                    $end += 1;
+                }
+            }
+            $updated = substr_replace($updated, $edit['replacement'], $edit['start'], $end - $edit['start']);
+        }
+
+        if (!empty($missingOptional)) {
+            $block = implode("\n", $missingOptional);
+            if (strpos($updated, "/* That's all, stop editing!") !== false) {
+                $updated = str_replace("/* That's all, stop editing!", $block . "\n/* That's all, stop editing!", $updated);
+            } else {
+                $updated = rtrim($updated) . "\n" . $block . "\n";
+            }
+        }
+
+        return $updated;
+    }
+
+    /**
+     * Structurally verify that wp-config.php defines all required DB constants and $table_prefix
+     * as single unconditional literals matching the expected destination values (never exposing secrets).
+     */
+    private function verifyWpConfigValues(string $src, array $expectedDefines, string $expectedPrefix): void
+    {
+        $parsed = $this->inspectWpConfigTokens($src);
+        $constants = $parsed['constants'];
+
+        foreach ($expectedDefines as $constName => $expectedVal) {
+            $occs = $constants[$constName] ?? [];
+            if (count($occs) < 1) {
+                throw new \RuntimeException("wp-config.php verification failed: no definition found for '{$constName}'.");
+            }
+            for ($d = 1; $d < count($occs); $d++) {
+                // Later definitions are shadowed by the first (inert) only if they are plain unconditional literals
+                if (empty($occs[$d]['unconditional']) || empty($occs[$d]['is_literal'])) {
+                    throw new \RuntimeException("wp-config.php verification failed: unresolved competing definition for '{$constName}'.");
+                }
+            }
+            $occ = $occs[0];
+            if (empty($occ['unconditional']) || empty($occ['is_literal']) || $occ['literal_value'] !== $expectedVal) {
+                throw new \RuntimeException("wp-config.php verification failed: '{$constName}' does not resolve to the destination value.");
+            }
+        }
+
+        $pOccs = $parsed['table_prefix'] ?? [];
+        for ($d = 1; $d < count($pOccs); $d++) {
+            if (empty($pOccs[$d]['unconditional']) || empty($pOccs[$d]['is_literal'])) {
+                throw new \RuntimeException('wp-config.php verification failed: unresolved competing $table_prefix assignment.');
+            }
+        }
+        if (count($pOccs) < 1 || empty($pOccs[0]['unconditional']) || empty($pOccs[0]['is_literal']) || $pOccs[0]['literal_value'] !== $expectedPrefix) {
+            throw new \RuntimeException('wp-config.php verification failed: $table_prefix does not match destination prefix.');
+        }
     }
 
     /**
@@ -1364,7 +2476,7 @@ class WbmStandaloneInstaller
      */
     private function deploySearchReplace()
     {
-        $state = &$_SESSION['wbm_deploy_state'];
+        $state = $this->loadDeployState(true);
         $creds = $state['db_creds'] ?? null;
         if (!$creds) {
             throw new \RuntimeException("Database credentials missing from deployment session.");
@@ -1430,6 +2542,7 @@ class WbmStandaloneInstaller
         }
 
         $state['sr_state'] = $result['state'];
+        $this->saveDeployState($state);
 
         if ($result['done']) {
             $updated = (int) $result['rows_updated'];
@@ -1463,7 +2576,7 @@ class WbmStandaloneInstaller
      */
     private function deployVerifyMigration()
     {
-        $state = &$_SESSION['wbm_deploy_state'];
+        $state = $this->loadDeployState(true);
         $creds = $state['db_creds'] ?? null;
         if (!$creds) {
             throw new \RuntimeException("Database credentials missing from deployment session.");
@@ -1474,6 +2587,7 @@ class WbmStandaloneInstaller
         $pass = $creds['pass'];
         $name = $creds['name'];
         $prefix = $creds['prefix'] ?? 'wp_';
+        $configHost = (string) $creds['host']; // wp-config.php stores host[:port|:socket] verbatim
 
         $port = 3306;
         $socket = null;
@@ -1492,6 +2606,28 @@ class WbmStandaloneInstaller
             throw new \RuntimeException("Database connection failed during verification: " . $this->sanitizeDbError($conn->connect_error));
         }
 
+        // Verify the final wp-config.php structurally resolves to the destination credentials
+        $wpConfigPath = WBM_TARGET_DIR . DIRECTORY_SEPARATOR . 'wp-config.php';
+        if (!file_exists($wpConfigPath) && file_exists(dirname(WBM_TARGET_DIR) . DIRECTORY_SEPARATOR . 'wp-config.php')) {
+            $wpConfigPath = dirname(WBM_TARGET_DIR) . DIRECTORY_SEPARATOR . 'wp-config.php';
+        }
+        $wpConfigContent = @file_get_contents($wpConfigPath);
+        if ($wpConfigContent === false) {
+            $conn->close();
+            throw new \RuntimeException('Verification failed: destination wp-config.php is missing or unreadable.');
+        }
+        try {
+            $this->verifyWpConfigValues($wpConfigContent, [
+                'DB_NAME'     => (string) $name,
+                'DB_USER'     => (string) $user,
+                'DB_PASSWORD' => (string) $pass,
+                'DB_HOST'     => $configHost,
+            ], (string) $prefix);
+        } catch (\Throwable $cfgErr) {
+            $conn->close();
+            throw $cfgErr;
+        }
+
         $destUrl = trim((string) ($state['dest_url'] ?? ''));
         $sourceUrl = trim((string) ($state['source_url'] ?? ''));
         $sourcePath = trim((string) ($state['source_path'] ?? ''));
@@ -1505,7 +2641,13 @@ class WbmStandaloneInstaller
 
         $conn->close();
 
+        if (!empty($report['summary']['failed'])) {
+            $this->logInstaller('ERROR', "Migration verification failed ({$report['summary']['failed']} failed check(s)).");
+            throw new \RuntimeException("Migration verification failed ({$report['summary']['failed']} failed check(s)).");
+        }
+
         $state['verification'] = $report;
+        $this->saveDeployState($state);
         $this->logInstaller('INFO', "Migration verification completed ({$report['summary']['passed']} passed, {$report['summary']['failed']} failed).");
 
         echo json_encode([
@@ -1524,7 +2666,7 @@ class WbmStandaloneInstaller
      */
     private function actionMigrationPreview()
     {
-        $state = $_SESSION['wbm_deploy_state'] ?? [];
+        $state = $this->loadDeployState(false) ?? [];
         $creds = $state['db_creds'] ?? [
             'host'   => trim((string) ($_POST['db_host'] ?? 'localhost')),
             'user'   => trim((string) ($_POST['db_user'] ?? '')),
@@ -1636,7 +2778,7 @@ class WbmStandaloneInstaller
      */
     private function actionMigrationVerify()
     {
-        $state = $_SESSION['wbm_deploy_state'] ?? [];
+        $state = $this->loadDeployState(false) ?? [];
         $creds = $state['db_creds'] ?? [
             'host'   => trim((string) ($_POST['db_host'] ?? 'localhost')),
             'user'   => trim((string) ($_POST['db_user'] ?? '')),
@@ -2239,11 +3381,14 @@ class WbmStandaloneInstaller
     {
         $this->logInstaller('INFO', 'Starting post-migration cleanup and log persistence.');
 
-        // 1. Remove staging directory
-        $this->deleteDirectory(WBM_STAGING_DIR);
+        // 1. Remove staging directory and report cleanup status explicitly
+        $stagingCleaned = $this->deleteDirectory(WBM_STAGING_DIR);
+        if (!$stagingCleaned) {
+            $this->logInstaller('ERROR', 'Failed to completely remove staging directory during cleanup.');
+        }
 
         // 2. Remove working lock if present
-        @unlink(WBM_RUN_LOCK);
+        $lockRemoved = !file_exists(WBM_RUN_LOCK) || @unlink(WBM_RUN_LOCK);
 
         // 3. Persist installer and bootstrap logs into protected WBM storage directory (if available)
         $logPersistence = $this->persistInstallerLogs();
@@ -2252,20 +3397,25 @@ class WbmStandaloneInstaller
         file_put_contents(WBM_DONE_LOCK, "MIGRATION_COMPLETED\nDATE: " . gmdate('c') . "\nIP: " . ($_SERVER['REMOTE_ADDR'] ?? 'CLI') . "\n", LOCK_EX);
         @file_put_contents(WBM_TARGET_DIR . '/.wbm_cleanup_pending', json_encode(['created_at' => gmdate('c')]), LOCK_EX);
 
-        // 5. Clear sensitive session data
-        unset($_SESSION['wbm_deploy_state']);
+        // 5. Clear sensitive session & file-backed deployment state
+        $this->clearDeployState();
         unset($_SESSION['wbm_authenticated']);
         unset($_SESSION['wbm_csrf_token']);
 
         // 6. Defer installer & backup file deletion until administrator logs into WordPress Admin
         echo json_encode([
-            'success'                => true,
+            'success'                => $stagingCleaned && $lockRemoved,
             'self_deleted'           => false,
             'deferred_to_login'      => true,
+            'staging_cleaned'        => $stagingCleaned,
+            'lock_removed'           => $lockRemoved,
+            'cleanup_error'          => ($stagingCleaned && $lockRemoved) ? null : 'One or more temporary staging/lock files could not be removed.',
             'installer_file'         => basename(WBM_INSTALLER_FILE),
             'logs_persisted'         => $logPersistence['persisted'],
             'logs_preserved_locally' => $logPersistence['preserved_locally'],
-            'message'                => 'Migration complete! Installer is locked. Log in to WordPress Admin to automatically delete the installer and backup archive files.',
+            'message'                => ($stagingCleaned && $lockRemoved)
+                ? 'Migration complete! Installer is locked. Log in to WordPress Admin to automatically delete the installer and backup archive files.'
+                : 'Migration complete, but some temporary staging or lock files could not be removed automatically.',
         ]);
     }
 
@@ -2650,15 +3800,37 @@ class WbmStandaloneInstaller
     /**
      * Recursively delete directory.
      */
-    private function deleteDirectory(string $dir)
+    /**
+     * Recursively delete directory and report whether removal succeeded.
+     */
+    private function deleteDirectory(string $dir): bool
     {
-        if (!file_exists($dir)) return;
-        $files = array_diff(scandir($dir), ['.', '..']);
+        if (!file_exists($dir) && !is_link($dir)) {
+            return true;
+        }
+        if (is_link($dir)) {
+            return @unlink($dir);
+        }
+        $entries = @scandir($dir);
+        if (!is_array($entries)) {
+            return false;
+        }
+        $ok = true;
+        $files = array_diff($entries, ['.', '..']);
         foreach ($files as $file) {
             $p = $dir . DIRECTORY_SEPARATOR . $file;
-            is_dir($p) ? $this->deleteDirectory($p) : @unlink($p);
+            if (is_dir($p) && !is_link($p)) {
+                if (!$this->deleteDirectory($p)) {
+                    $ok = false;
+                }
+            } elseif (!@unlink($p)) {
+                $ok = false;
+            }
         }
-        @rmdir($dir);
+        if (!@rmdir($dir)) {
+            $ok = false;
+        }
+        return $ok;
     }
 
     /**
@@ -2681,7 +3853,7 @@ class WbmStandaloneInstaller
         $msg = preg_replace('/password\s*=\s*[\'"][^\'"]*[\'"]/i', 'password=***', $msg);
         // Strip absolute paths
         $msg = str_replace([__DIR__, dirname(__DIR__)], '[ROOT]', $msg);
-        return htmlspecialchars($msg, ENT_QUOTES, 'UTF-8');
+        return $msg;
     }
 
     /**
@@ -3054,6 +4226,34 @@ class WbmStandaloneInstaller
                 <span id="db-test-status" style="margin-left:12px;font-size:13px;"></span>
             </div>
 
+            <div style="margin-top:20px;padding:14px 16px;background:#f9fafb;border:1px solid var(--border);border-radius:6px;">
+                <div style="font-size:14px;font-weight:600;color:var(--text);margin-bottom:4px;">Database Charset &amp; Collation Compatibility</div>
+                <div style="font-size:12px;color:var(--text-muted);margin-bottom:12px;">
+                    Leave on <strong>Auto</strong> to automatically map unsupported MySQL/MariaDB collations (such as <code>utf8mb3_uca1400_ai_ci</code> or <code>utf8mb4_0900_ai_ci</code>), or select an explicit target charset and collation before starting deployment.
+                </div>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="db-charset">Target Charset</label>
+                        <select id="db-charset" style="width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:#fff;">
+                            <option value="">Auto (Smart Compatibility Mapping)</option>
+                            <option value="utf8mb4">utf8mb4 (Recommended)</option>
+                            <option value="utf8">utf8 (Legacy 3-byte UTF-8)</option>
+                            <option value="latin1">latin1</option>
+                        </select>
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="db-collation">Target Collation</label>
+                        <select id="db-collation" style="width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:#fff;">
+                            <option value="">Auto (Map Unsupported Collations)</option>
+                            <option value="utf8mb4_unicode_ci">utf8mb4_unicode_ci</option>
+                            <option value="utf8mb4_general_ci">utf8mb4_general_ci</option>
+                            <option value="utf8_unicode_ci">utf8_unicode_ci</option>
+                            <option value="utf8_general_ci">utf8_general_ci</option>
+                        </select>
+                    </div>
+                </div>
+            </div>
+
             <h3 style="margin-top:24px;margin-bottom:8px;font-size:15px;color:var(--text);border-top:1px solid var(--border);padding-top:16px;">
                 Migration URL &amp; Path Mapping (Batch 8)
             </h3>
@@ -3102,6 +4302,7 @@ class WbmStandaloneInstaller
                     <span style="display:inline-flex;align-items:center;gap:8px;"><span class="spinner-inline" id="deploy-spinner" style="border-color:rgba(37,99,235,0.22);border-top-color:var(--primary);"></span><span id="deploy-status-text">Preparing deployment...</span></span>
                     <strong id="deploy-progress-pct">0%</strong>
                 </div>
+                <div id="deploy-activity" style="font-size:12px;color:#64748b;margin-top:6px;" aria-live="polite"></div>
             </div>
 
             <div class="log-console" id="log-console">
@@ -3387,6 +4588,7 @@ class WbmStandaloneInstaller
                         || (res.manifest && res.manifest.database && res.manifest.database.table_prefix)
                         || '';
                     state.sourceTablePrefix = pkgPrefix;
+                    state.sourceDbCharset = (res.manifest && ((res.manifest.database && res.manifest.database.charset) || (res.manifest.source_site && res.manifest.source_site.db_charset))) || '';
                     if (pkgPrefix && document.getElementById('db-prefix')) {
                         document.getElementById('db-prefix').value = pkgPrefix;
                     }
@@ -3493,8 +4695,25 @@ class WbmStandaloneInstaller
                     db_prefix: document.getElementById('db-prefix').value.trim()
                 };
                 post('test_database', creds).then(function(res) {
-                    status.textContent = 'Connection Successful (MySQL ' + res.server_version + ')';
+                    var eng = res.db_engine || 'MySQL';
+                    status.textContent = 'Connection Successful (' + eng + ' ' + res.server_version + ')';
                     status.style.color = 'var(--success)';
+                    if (Array.isArray(res.available_collations) && res.available_collations.length > 0) {
+                        var colSel = document.getElementById('db-collation');
+                        if (colSel) {
+                            var prevVal = colSel.value;
+                            colSel.innerHTML = '<option value="">Auto (Map Unsupported Collations)</option>';
+                            res.available_collations.forEach(function(col) {
+                                var opt = document.createElement('option');
+                                opt.value = col;
+                                opt.textContent = col;
+                                colSel.appendChild(opt);
+                            });
+                            if (prevVal && res.available_collations.indexOf(prevVal) !== -1) {
+                                colSel.value = prevVal;
+                            }
+                        }
+                    }
                     state.dbCreds = creds;
                 }).catch(function(err) {
                     status.textContent = 'Failed: ' + err.message;
@@ -3520,8 +4739,39 @@ class WbmStandaloneInstaller
                 WbmApp.runDeploySlice(payload);
             },
 
+            phaseLabels: {
+                init: 'Initializing deployment',
+                import_db: 'Importing database',
+                extract_files: 'Extracting and deploying site files',
+                search_replace: 'Running database search & replace',
+                configure_wp: 'Writing wp-config.php',
+                verify_migration: 'Verifying migration'
+            },
+
+            // Truthful "still working" indicator: shows the operation actually running and elapsed time since its request began.
+            startActivity: function(label) {
+                var el = document.getElementById('deploy-activity');
+                var t0 = Date.now();
+                if (WbmApp.activityTimer) clearInterval(WbmApp.activityTimer);
+                if (!el) return;
+                var tick = function() {
+                    var s = Math.floor((Date.now() - t0) / 1000);
+                    el.textContent = 'Working: ' + label + ' \u2014 waiting for server (' + s + 's elapsed). The exact percentage cannot be measured for this step.';
+                };
+                tick();
+                WbmApp.activityTimer = setInterval(tick, 1000);
+            },
+
+            stopActivity: function(finalText) {
+                if (WbmApp.activityTimer) { clearInterval(WbmApp.activityTimer); WbmApp.activityTimer = null; }
+                var el = document.getElementById('deploy-activity');
+                if (el) el.textContent = finalText || '';
+            },
+
             runDeploySlice: function(payload) {
+                WbmApp.startActivity(WbmApp.phaseLabels[payload.phase] || 'Processing');
                 post('deploy_slice', payload).then(function(res) {
+                    WbmApp.stopActivity(res.step_label ? ('Last update ' + new Date().toLocaleTimeString() + ' \u2014 ' + res.step_label + (res.total ? ' (' + res.processed + ' of ' + res.total + ')' : '')) : ('Last update ' + new Date().toLocaleTimeString()));
                     var pct = res.progress || 0;
                     document.getElementById('deploy-progress-fill').style.width = pct + '%';
                     document.getElementById('deploy-progress-pct').textContent = pct + '%';
@@ -3542,6 +4792,7 @@ class WbmStandaloneInstaller
                         }, 250);
                     }
                 }).catch(function(err) {
+                    WbmApp.stopActivity('');
                     state.isDeploying = false;
                     log('Deployment failed: ' + err.message, 'error');
                     showAlert('Deployment encountered an error: ' + err.message, 'danger');
@@ -3649,16 +4900,46 @@ class WbmStandaloneInstaller
                 showAlert('Database name and username are required.', 'danger');
                 return;
             }
+            var selCharset = document.getElementById('db-charset') ? document.getElementById('db-charset').value : '';
+            var selCollation = document.getElementById('db-collation') ? document.getElementById('db-collation').value : '';
+            var srcCharset = (state.sourceDbCharset || '').trim().toLowerCase();
+            var effTarget = selCharset ? selCharset.trim().toLowerCase() : (selCollation ? selCollation.split('_')[0].trim().toLowerCase() : '');
+            var classifyCharsetConversion = function(src, tgt) {
+                if (!tgt) return 'auto';
+                var norm = function(c) { return (c === 'utf8') ? 'utf8mb3' : c; };
+                var nSrc = norm(src);
+                var nTgt = norm(tgt);
+                var known = { ascii: 1, latin1: 1, utf8mb3: 1, utf8mb4: 1 };
+                if (!nSrc || !known[nSrc] || !known[nTgt]) return 'unknown';
+                if (nSrc === nTgt) return 'lossless';
+                if (nSrc === 'ascii' && (nTgt === 'latin1' || nTgt === 'utf8mb3' || nTgt === 'utf8mb4')) return 'lossless';
+                if (nSrc === 'latin1' && (nTgt === 'utf8mb3' || nTgt === 'utf8mb4')) return 'lossless';
+                if (nSrc === 'utf8mb3' && nTgt === 'utf8mb4') return 'lossless';
+                return 'lossy';
+            };
+            var convClass = classifyCharsetConversion(srcCharset, effTarget);
+            var confirmTitle = 'Confirm Database & File Deployment';
+            var confirmBody = 'This will import the backup database into "' + name + '" and deploy site files to the destination directory. Existing data will be overwritten. Continue?';
+            if (convClass === 'lossy') {
+                confirmTitle = 'Confirm Lossy Charset Conversion & Deployment';
+                confirmBody = 'WARNING: Converting from source charset "' + srcCharset + '" to narrower target charset "' + effTarget + '" may cause character loss, truncation, or SQL import failure if the backup or mixed columns contain unsupported characters (such as 4-byte UTF-8 emojis or non-ASCII characters). Existing data in "' + name + '" will also be overwritten. Continue?';
+            } else if (convClass === 'unknown') {
+                confirmTitle = 'Confirm Charset Override & Deployment';
+                confirmBody = 'WARNING: Source charset metadata is unavailable or incomplete ("' + (srcCharset || 'unknown') + '"), and mixed table/column charsets may exist. Forcing target charset "' + effTarget + '" may cause character loss or SQL import failure. Existing data in "' + name + '" will also be overwritten. Continue?';
+            }
+
             showConfirmModal(
-                'Confirm Database & File Deployment',
-                'This will import the backup database into "' + name + '" and deploy site files to the destination directory. Existing data will be overwritten. Continue?',
+                confirmTitle,
+                confirmBody,
                 function() {
                     state.dbCreds = {
                         db_host: document.getElementById('db-host').value.trim(),
                         db_name: name,
                         db_user: user,
                         db_pass: document.getElementById('db-pass').value,
-                        db_prefix: document.getElementById('db-prefix').value.trim()
+                        db_prefix: document.getElementById('db-prefix').value.trim(),
+                        db_charset: selCharset,
+                        db_collation: selCollation
                     };
                     WbmApp.startDeployment();
                 }

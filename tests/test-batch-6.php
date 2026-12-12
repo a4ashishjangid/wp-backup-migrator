@@ -909,49 +909,65 @@ class Batch6TestSuite
             'root_path'  => $destDir,
         ], 1);
 
-        // 2a. Initial dispatch schedules tick in WP-Cron
-        BackgroundRunner::dispatch($contJobId);
-        $this->assert('Initial restore worker tick scheduled in WP-Cron', wp_next_scheduled(BackgroundRunner::CRON_WORKER_HOOK, [$contJobId]) !== false, 'Initial tick missing');
-
-        // 2b. Execute Slice 1: preflight & database import (overwriting wp_options)
-        $worker = new JobWorker();
-        $slice1 = $worker->executeSlice($contJobId, 5.0);
-        $this->assert('Restore job remains accessible in database with in_progress status after wp_options import', $slice1['status'] === 'in_progress', 'Job not accessible/in_progress');
-
-        // 2c. Verify wp_options was actually restored from dump
-        wp_cache_delete($sentinelKey, 'options');
-        wp_cache_delete('alloptions', 'options');
-        $restoredSentinel = $wpdb->get_var($wpdb->prepare("SELECT option_value FROM {$tableOptions} WHERE option_name = %s", $sentinelKey));
-        $this->assert('wp_options restored from backup (sentinel value matches)', $restoredSentinel === $sentinelVal, 'Sentinel option not restored');
-
-        // 2d. Verify active restore worker tick survived wp_options overwrite
-        wp_cache_delete('cron', 'options');
-        $tickSurvived = (wp_next_scheduled(BackgroundRunner::CRON_WORKER_HOOK, [$contJobId]) !== false);
-        $this->assert('Active restore worker tick survives wp_options restore via ensureWorkerScheduled', $tickSurvived, 'Worker tick lost after options restore');
-
-        // 2e. If event disappears, ensureWorkerScheduled safely reschedules it
-        wp_clear_scheduled_hook(BackgroundRunner::CRON_WORKER_HOOK, [$contJobId]);
-        BackgroundRunner::ensureWorkerScheduled($contJobId);
-        $this->assert('BackgroundRunner::ensureWorkerScheduled safely reschedules missing worker tick', wp_next_scheduled(BackgroundRunner::CRON_WORKER_HOOK, [$contJobId]) !== false, 'Worker tick not rescheduled');
-
-        // 2f. Concurrency locking check: duplicate worker execution strictly blocked
-        $cLock = new JobLock($contJobId);
-        $cLock->acquire(0);
-        $cLock2 = new JobLock($contJobId);
-        $this->assert('Concurrent worker execution strictly blocked by JobLock', $cLock2->acquire(0) === false, 'Concurrent execution was not blocked');
-        $cLock->release();
-
-        // 2g. Drive subsequent ticks via genuine WP-Cron handler until terminal state
-        for ($t = 0; $t < 10; $t++) {
-            BackgroundRunner::handleWorkerTick($contJobId);
-            $checkJob = JobManager::getRawJob($contJobId);
-            if (in_array($checkJob['status'], ['completed', 'failed', 'cancelled'], true)) {
-                break;
+        // Prevent out-of-process async wp-cron.php HTTP loopback from racing with the synchronous tick loop below.
+        $blockCronLoopback = static function ($preempt, $parsedArgs, $url) {
+            if (is_string($url) && strpos($url, 'wp-cron.php') !== false) {
+                return ['headers' => [], 'body' => '', 'response' => ['code' => 200, 'message' => 'OK']];
             }
+            return $preempt;
+        };
+        add_filter('pre_http_request', $blockCronLoopback, 10, 3);
+
+        try {
+            // 2a. Initial dispatch schedules tick in WP-Cron
+            BackgroundRunner::dispatch($contJobId);
+            $this->assert('Initial restore worker tick scheduled in WP-Cron', wp_next_scheduled(BackgroundRunner::CRON_WORKER_HOOK, [$contJobId]) !== false, 'Initial tick missing');
+
+            // 2b. Execute Slice 1 (preflight + file_extraction) & Slice 2 (database_import overwriting wp_options)
+            $worker = new JobWorker();
+            $slice1 = $worker->executeSlice($contJobId, 5.0);
+            if (($slice1['stage'] ?? '') === 'database_import') {
+                $slice1 = $worker->executeSlice($contJobId, 5.0);
+            }
+            $this->assert('Restore job remains accessible in database with in_progress status after wp_options import', $slice1['status'] === 'in_progress', 'Job not accessible/in_progress');
+
+            // 2c. Verify wp_options was actually restored from dump
+            wp_cache_delete($sentinelKey, 'options');
+            wp_cache_delete('alloptions', 'options');
+            $restoredSentinel = $wpdb->get_var($wpdb->prepare("SELECT option_value FROM {$tableOptions} WHERE option_name = %s", $sentinelKey));
+            $this->assert('wp_options restored from backup (sentinel value matches)', $restoredSentinel === $sentinelVal, 'Sentinel option not restored');
+
+            // 2d. Verify active restore worker tick survived wp_options overwrite
+            wp_cache_delete('cron', 'options');
+            $tickSurvived = (wp_next_scheduled(BackgroundRunner::CRON_WORKER_HOOK, [$contJobId]) !== false);
+            $this->assert('Active restore worker tick survives wp_options restore via ensureWorkerScheduled', $tickSurvived, 'Worker tick lost after options restore');
+
+            // 2e. If event disappears, ensureWorkerScheduled safely reschedules it
+            wp_clear_scheduled_hook(BackgroundRunner::CRON_WORKER_HOOK, [$contJobId]);
+            BackgroundRunner::ensureWorkerScheduled($contJobId);
+            $this->assert('BackgroundRunner::ensureWorkerScheduled safely reschedules missing worker tick', wp_next_scheduled(BackgroundRunner::CRON_WORKER_HOOK, [$contJobId]) !== false, 'Worker tick not rescheduled');
+
+            // 2f. Concurrency locking check: duplicate worker execution strictly blocked
+            $cLock = new JobLock($contJobId);
+            $cLock->acquire(0);
+            $cLock2 = new JobLock($contJobId);
+            $this->assert('Concurrent worker execution strictly blocked by JobLock', $cLock2->acquire(0) === false, 'Concurrent execution was not blocked');
+            $cLock->release();
+
+            // 2g. Drive subsequent ticks via genuine WP-Cron handler until terminal state
+            for ($t = 0; $t < 10; $t++) {
+                BackgroundRunner::handleWorkerTick($contJobId);
+                $checkJob = JobManager::getRawJob($contJobId);
+                if (in_array($checkJob['status'], ['completed', 'failed', 'cancelled'], true)) {
+                    break;
+                }
+            }
+            $finalContJob = JobManager::getRawJob($contJobId);
+            $this->assert('Restore job reaches completed terminal state via WP-Cron ticks', $finalContJob['status'] === 'completed', 'Restore job did not complete');
+            $this->assert('Completed restore job has no residual lingering worker tick in WP-Cron', wp_next_scheduled(BackgroundRunner::CRON_WORKER_HOOK, [$contJobId]) === false, 'Lingering tick after completion');
+        } finally {
+            remove_filter('pre_http_request', $blockCronLoopback, 10);
         }
-        $finalContJob = JobManager::getRawJob($contJobId);
-        $this->assert('Restore job reaches completed terminal state via WP-Cron ticks', $finalContJob['status'] === 'completed', 'Restore job did not complete');
-        $this->assert('Completed restore job has no residual lingering worker tick in WP-Cron', wp_next_scheduled(BackgroundRunner::CRON_WORKER_HOOK, [$contJobId]) === false, 'Lingering tick after completion');
 
         // Clean up continuity artifacts
         $wpdb->query($wpdb->prepare("DELETE FROM {$tableOptions} WHERE option_name = %s", $sentinelKey));

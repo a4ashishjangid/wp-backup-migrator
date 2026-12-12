@@ -104,12 +104,21 @@ class WbmArchiveWriter
                 return ['status' => 'unrecoverable', 'error' => 'invalid_wbma_header'];
             }
 
-            // Verify last committed frame content if recorded
+            // Verify last committed frame content if archive has progressed beyond header
             $lastFrameOffset = isset($checkpoint['last_frame_offset']) ? (int) $checkpoint['last_frame_offset'] : 0;
             $lastFrameCrc = isset($checkpoint['last_frame_crc32b']) ? (string) $checkpoint['last_frame_crc32b'] : '';
             $lastFrameType = isset($checkpoint['last_frame_type']) ? (int) $checkpoint['last_frame_type'] : 0;
 
-            if ($lastFrameOffset >= self::HEADER_SIZE && $lastFrameOffset < $expectedOffset) {
+            if ($expectedOffset > self::HEADER_SIZE) {
+                if (
+                    $lastFrameOffset < self::HEADER_SIZE
+                    || $lastFrameOffset >= $expectedOffset
+                    || $lastFrameType <= 0
+                    || !preg_match('/^[a-f0-9]{8}$/i', $lastFrameCrc)
+                ) {
+                    return ['status' => 'unrecoverable', 'error' => 'corrupted_or_incomplete_checkpoint_metadata'];
+                }
+
                 if (@fseek($fp, $lastFrameOffset) !== 0) {
                     return ['status' => 'unrecoverable', 'error' => 'seek_last_frame_failed'];
                 }
@@ -121,7 +130,8 @@ class WbmArchiveWriter
                 if ($frameData === false || ord($frameData[0]) !== $lastFrameType) {
                     return ['status' => 'unrecoverable', 'error' => 'last_frame_type_mismatch'];
                 }
-                if ($lastFrameCrc !== '' && hash('crc32b', $frameData, true) !== hex2bin($lastFrameCrc)) {
+                $expectedCrcBin = @hex2bin($lastFrameCrc);
+                if ($expectedCrcBin === false || hash('crc32b', $frameData, true) !== $expectedCrcBin) {
                     return ['status' => 'unrecoverable', 'error' => 'last_frame_crc_mismatch'];
                 }
             }

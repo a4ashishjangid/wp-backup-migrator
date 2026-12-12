@@ -143,29 +143,36 @@ class JobLock
      */
     public function release()
     {
-        $released = true;
-
-        if ($this->lockMode === 'mysql') {
-            global $wpdb;
-            if ($wpdb && method_exists($wpdb, 'get_var')) {
-                $suppress = $wpdb->suppress_errors(true);
-                $query = $wpdb->prepare('SELECT RELEASE_LOCK(%s)', $this->lockKey);
-                $res = $wpdb->get_var($query);
-                $wpdb->suppress_errors($suppress);
-                $released = ($res === '1' || $res === 1);
-            }
-        } elseif ($this->lockMode === 'file' && is_resource($this->fileHandle)) {
-            @flock($this->fileHandle, LOCK_UN);
-            @fclose($this->fileHandle);
-            $this->fileHandle = null;
-
-            if ($this->lockFilePath && file_exists($this->lockFilePath)) {
-                @unlink($this->lockFilePath);
-            }
+        // Only the lock instance that actually acquired the lock may release it.
+        if ($this->lockMode === null) {
+            return false;
         }
 
-        unset(self::$processLocks[$this->lockKey]);
-        $this->lockMode = null;
+        $released = true;
+
+        try {
+            if ($this->lockMode === 'mysql') {
+                global $wpdb;
+                if ($wpdb && method_exists($wpdb, 'get_var')) {
+                    $suppress = $wpdb->suppress_errors(true);
+                    $query = $wpdb->prepare('SELECT RELEASE_LOCK(%s)', $this->lockKey);
+                    $res = $wpdb->get_var($query);
+                    $wpdb->suppress_errors($suppress);
+                    $released = ($res === '1' || $res === 1);
+                }
+            } elseif ($this->lockMode === 'file' && is_resource($this->fileHandle)) {
+                @flock($this->fileHandle, LOCK_UN);
+                @fclose($this->fileHandle);
+                $this->fileHandle = null;
+
+                if ($this->lockFilePath && file_exists($this->lockFilePath)) {
+                    @unlink($this->lockFilePath);
+                }
+            }
+        } finally {
+            unset(self::$processLocks[$this->lockKey]);
+            $this->lockMode = null;
+        }
 
         return $released;
     }

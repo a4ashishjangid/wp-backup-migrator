@@ -111,6 +111,7 @@ class InstallerBuilder
             'package_name'      => $packageName,
             'token_hash'        => $tokenHash,
             'password_hash'     => $passwordHash,
+            'state_secret'      => bin2hex(random_bytes(32)),
             'logo_data_uri'     => $logoDataUri,
         ];
 

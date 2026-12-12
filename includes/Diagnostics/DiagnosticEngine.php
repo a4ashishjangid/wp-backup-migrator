@@ -307,6 +307,24 @@ class DiagnosticEngine
     }
 
     /**
+     * Detect whether the active database server is MariaDB or MySQL.
+     *
+     * @param string $dbVersion      Result of SELECT VERSION().
+     * @param string $versionComment Result of SELECT @@version_comment.
+     * @return string 'MariaDB', 'MySQL', or 'Unknown'.
+     */
+    public static function detectDatabaseEngine(string $dbVersion, string $versionComment = ''): string
+    {
+        if ($dbVersion === '' || $dbVersion === 'Unknown') {
+            return 'Unknown';
+        }
+        if (stripos($dbVersion, 'mariadb') !== false || ($versionComment !== '' && stripos($versionComment, 'mariadb') !== false)) {
+            return 'MariaDB';
+        }
+        return 'MySQL';
+    }
+
+    /**
      * Check database connectivity, server version, and required schema tables.
      *
      * @return array
@@ -317,6 +335,8 @@ class DiagnosticEngine
 
         $connected = ($wpdb->dbh !== false && empty($wpdb->last_error));
         $dbVersion = $wpdb->get_var('SELECT VERSION()') ?: 'Unknown';
+        $versionComment = $connected ? (string) $wpdb->get_var('SELECT @@version_comment') : '';
+        $dbEngine = self::detectDatabaseEngine((string) $dbVersion, $versionComment);
 
         // Check required persistence tables
         $tablesExist = Schema::verifyTablesExist();
@@ -333,8 +353,15 @@ class DiagnosticEngine
                 'label'       => __('Database Connectivity', 'wp-backup-migrator'),
                 'value'       => $connected ? __('Connected', 'wp-backup-migrator') : __('Disconnected / Error', 'wp-backup-migrator'),
                 'status'      => $connected ? 'pass' : 'fail',
-                'message'     => $connected ? sprintf(__('Active database connection (Server %s).', 'wp-backup-migrator'), $dbVersion) : __('Database connection error.', 'wp-backup-migrator'),
+                'message'     => $connected ? sprintf(__('Active %s database connection (Server %s).', 'wp-backup-migrator'), $dbEngine, $dbVersion) : __('Database connection error.', 'wp-backup-migrator'),
                 'remediation' => $connected ? null : __('Verify database credentials and MySQL server status in wp-config.php.', 'wp-backup-migrator'),
+            ],
+            'db_engine' => [
+                'label'       => __('Database Engine', 'wp-backup-migrator'),
+                'value'       => $dbEngine,
+                'status'      => $connected ? 'pass' : 'fail',
+                'message'     => $connected ? sprintf(__('Detected %s database server (Version %s).', 'wp-backup-migrator'), $dbEngine, $dbVersion) : __('Database engine could not be detected.', 'wp-backup-migrator'),
+                'remediation' => $connected ? null : __('Verify database connectivity to detect MySQL or MariaDB.', 'wp-backup-migrator'),
             ],
             'schema_tables' => [
                 'label'       => __('Plugin Schema Tables', 'wp-backup-migrator'),
@@ -423,14 +450,14 @@ class DiagnosticEngine
         $lastFailedJob = null;
 
         if (!empty($wpdb->get_var($wpdb->prepare("SHOW TABLES LIKE %s", $tableJobs)))) {
-            // Failed backup jobs
+            // Failed backup jobs (real jobs use 'full', 'database', 'db', 'files', or 'backup')
             $failedJobsCount = (int) $wpdb->get_var(
-                "SELECT COUNT(*) FROM {$tableJobs} WHERE type = 'backup' AND status = 'failed'"
+                "SELECT COUNT(*) FROM {$tableJobs} WHERE type != 'restore' AND status = 'failed'"
             );
 
             if ($failedJobsCount > 0) {
                 $lastFailedJob = $wpdb->get_row(
-                    "SELECT job_id, name, stage, error_code, error_message, updated_at FROM {$tableJobs} WHERE type = 'backup' AND status = 'failed' ORDER BY updated_at DESC LIMIT 1",
+                    "SELECT job_id, name, stage, error_code, error_message, updated_at FROM {$tableJobs} WHERE type != 'restore' AND status = 'failed' ORDER BY updated_at DESC LIMIT 1",
                     ARRAY_A
                 );
             }

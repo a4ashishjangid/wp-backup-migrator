@@ -48,10 +48,36 @@ class BackgroundRunner
             return false;
         }
 
+        // Flush cron/options cache so persistent object caches see authoritative schedule state
+        if (function_exists('wp_cache_delete')) {
+            wp_cache_delete('alloptions', 'options');
+            wp_cache_delete('cron', 'options');
+        }
+
         // Check if a tick event is already scheduled for this job
         $existing = wp_next_scheduled(self::CRON_WORKER_HOOK, [$jobId]);
         if (!$existing) {
-            wp_schedule_single_event(time(), self::CRON_WORKER_HOOK, [$jobId]);
+            $scheduled = wp_schedule_single_event(time(), self::CRON_WORKER_HOOK, [$jobId], true);
+            if ($scheduled === false || (function_exists('is_wp_error') && is_wp_error($scheduled))) {
+                $errMsg = (function_exists('is_wp_error') && is_wp_error($scheduled))
+                    ? $scheduled->get_error_message()
+                    : 'wp_schedule_single_event returned false';
+                Logger::error("Failed to schedule worker tick for job {$jobId}: {$errMsg}", $jobId);
+                $existingWarnings = !empty($job['warnings']) ? json_decode((string) $job['warnings'], true) : [];
+                if (!is_array($existingWarnings)) {
+                    $existingWarnings = [];
+                }
+                $warnText = "WP-Cron scheduling failed: {$errMsg}";
+                if (!in_array($warnText, $existingWarnings, true)) {
+                    $existingWarnings[] = $warnText;
+                }
+                JobManager::updateJob($jobId, [
+                    'error_code'    => 'cron_schedule_failed',
+                    'error_message' => $warnText,
+                    'warnings'      => $existingWarnings,
+                ]);
+                return false;
+            }
         }
 
         // Spawn WP-Cron non-blocking loopback request if possible
@@ -73,17 +99,43 @@ class BackgroundRunner
 
         $job = JobManager::getRawJob($jobId);
         if (!$job || in_array($job['status'], ['completed', 'failed', 'cancelled'], true)) {
+            if (function_exists('wp_cache_delete')) {
+                wp_cache_delete('alloptions', 'options');
+                wp_cache_delete('cron', 'options');
+            }
+            wp_clear_scheduled_hook(self::CRON_WORKER_HOOK, [$jobId]);
             return;
         }
 
         $worker = new JobWorker();
         $res = $worker->executeSlice($jobId);
 
-        // If job is still in progress, re-schedule the next tick immediately
+        if (function_exists('wp_cache_delete')) {
+            wp_cache_delete('alloptions', 'options');
+            wp_cache_delete('cron', 'options');
+        }
+
+        // If job is still in progress, re-schedule the next tick without creating duplicates
         $updatedJob = JobManager::getRawJob($jobId);
         if ($updatedJob && in_array($updatedJob['status'], ['queued', 'in_progress', 'cancel_requested'], true)) {
-            wp_schedule_single_event(time(), self::CRON_WORKER_HOOK, [$jobId]);
-            self::spawnCron();
+            $stageState = !empty($updatedJob['stage_state']) ? json_decode($updatedJob['stage_state'], true) : [];
+            $nextRun = (is_array($stageState) && !empty($stageState['next_retry_at']))
+                ? max(time(), (int) $stageState['next_retry_at'])
+                : time();
+
+            if (!wp_next_scheduled(self::CRON_WORKER_HOOK, [$jobId])) {
+                $scheduled = wp_schedule_single_event($nextRun, self::CRON_WORKER_HOOK, [$jobId], true);
+                if ($scheduled === false || (function_exists('is_wp_error') && is_wp_error($scheduled))) {
+                    $errMsg = (function_exists('is_wp_error') && is_wp_error($scheduled))
+                        ? $scheduled->get_error_message()
+                        : 'wp_schedule_single_event returned false';
+                    Logger::error("Failed to re-schedule worker tick for job {$jobId}: {$errMsg}", $jobId);
+                    return;
+                }
+            }
+            if ($nextRun <= time()) {
+                self::spawnCron();
+            }
         } else {
             wp_clear_scheduled_hook(self::CRON_WORKER_HOOK, [$jobId]);
         }
@@ -128,7 +180,10 @@ class BackgroundRunner
         // Re-check scheduled worker tick
         $existing = wp_next_scheduled(self::CRON_WORKER_HOOK, [$jobId]);
         if (!$existing) {
-            wp_schedule_single_event(time(), self::CRON_WORKER_HOOK, [$jobId]);
+            $scheduled = wp_schedule_single_event(time(), self::CRON_WORKER_HOOK, [$jobId], true);
+            if ($scheduled === false || (function_exists('is_wp_error') && is_wp_error($scheduled))) {
+                return false;
+            }
         }
 
         // Also ensure stale checker is present

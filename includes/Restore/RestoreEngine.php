@@ -43,7 +43,7 @@ class RestoreEngine
 
             // 1. Stage: Preflight
             if ($stage === 'preflight' || $stage === 'queued') {
-                $preflight = RestorePreflight::validatePackage($packageId, $restoreMode);
+                $preflight = RestorePreflight::validatePackage($packageId, $restoreMode, $destinationRoot);
 
                 if (!$preflight['valid']) {
                     $job['status'] = 'failed';
@@ -76,8 +76,10 @@ class RestoreEngine
                     $stagingDir = FileRestorer::getStagingDirectory($jobId);
                     $sqlStagedPath = $stagingDir . '/database.sql';
 
+                    $sqlExtractOk = false;
                     if (\WBM\Archive\WbmArchiveReader::isWbmaFile($zipPath)) {
-                        \WBM\Archive\WbmArchiveReader::extractDatabaseSql($zipPath, $sqlStagedPath);
+                        $dbRes = \WBM\Archive\WbmArchiveReader::extractDatabaseSql($zipPath, $sqlStagedPath);
+                        $sqlExtractOk = is_array($dbRes) ? !empty($dbRes['success']) : (bool) $dbRes;
                     } else {
                         $zip = new ZipArchive();
                         if ($zip->open($zipPath, ZipArchive::RDONLY) === true) {
@@ -85,8 +87,9 @@ class RestoreEngine
                             if ($sqlStream) {
                                 $outFp = @fopen($sqlStagedPath, 'wb');
                                 if ($outFp) {
-                                    stream_copy_to_stream($sqlStream, $outFp);
+                                    $copied = stream_copy_to_stream($sqlStream, $outFp);
                                     fclose($outFp);
+                                    $sqlExtractOk = ($copied !== false);
                                 }
                                 fclose($sqlStream);
                             }
@@ -94,7 +97,7 @@ class RestoreEngine
                         }
                     }
 
-                    if (!file_exists($sqlStagedPath)) {
+                    if (!$sqlExtractOk || !file_exists($sqlStagedPath)) {
                         $job['status'] = 'failed';
                         $job['stage'] = 'preflight';
                         $job['error_message'] = 'Failed to extract database.sql from backup package.';
@@ -105,9 +108,16 @@ class RestoreEngine
                     }
 
                     $stageState['sql_path'] = $sqlStagedPath;
-                    $job['stage'] = 'database_import';
-                    $job['progress_percent'] = 10.0;
-                    Logger::info("Restore preflight passed. Starting database import.", $jobId, 'database_import');
+                    if ($restoreMode === 'full') {
+                        // P0-2: Stage and verify all files BEFORE importing database so extraction failures never leave DB overwritten.
+                        $job['stage'] = 'file_extraction';
+                        $job['progress_percent'] = 10.0;
+                        Logger::info("Restore preflight passed. Staging and verifying site files before database import.", $jobId, 'file_extraction');
+                    } else {
+                        $job['stage'] = 'database_import';
+                        $job['progress_percent'] = 10.0;
+                        Logger::info("Restore preflight passed. Starting database import.", $jobId, 'database_import');
+                    }
                 } else {
                     $job['stage'] = 'file_extraction';
                     $job['progress_percent'] = 10.0;
@@ -128,28 +138,35 @@ class RestoreEngine
                 $stageState['sql_cursor'] = $importResult['cursor'];
                 $counters['statements_executed'] = $importResult['cursor']['statements'];
                 $counters['tables_imported'] = count($importResult['cursor']['tables_imported']);
+                if (!empty($importResult['warnings']) && is_array($importResult['warnings'])) {
+                    foreach ($importResult['warnings'] as $iw) {
+                        if (!in_array($iw, $warnings, true)) {
+                            $warnings[] = $iw;
+                        }
+                    }
+                }
 
                 if (!$importResult['success']) {
                     $job['status'] = 'failed';
                     $job['error_message'] = sprintf(
-                        __('Database restore failed: %s. The database is in a partially restored state; automatic database rollback is not supported in MySQL.', 'wp-backup-migrator'),
+                        __('Database restore failed: %s. The database is in a partially restored state; automatic database rollback is not supported in MySQL. Staged recovery files have been preserved.', 'wp-backup-migrator'),
                         $importResult['error']
                     );
                     $job['error_code'] = 'DATABASE_RESTORE_PARTIAL_FAILURE';
                     $stageState['partial_database'] = true;
+                    $stageState['staging_preserved'] = true;
                     Logger::error($job['error_message'], $jobId, 'database_import');
-                    FileRestorer::cleanupStaging($jobId);
                     break;
                 }
 
-                // Ensure WP-Cron scheduling and cache continuity survive potential wp_options restore
+                // Ensure WP-Cron scheduling survives potential wp_options restore (ensureWorkerScheduled flushes cache)
                 \WBM\Jobs\BackgroundRunner::ensureWorkerScheduled($jobId);
 
                 if ($importResult['done']) {
                     Logger::info("Database import completed ({$counters['statements_executed']} statements executed).", $jobId, 'database_import');
                     if ($restoreMode === 'full') {
-                        $job['stage'] = 'file_extraction';
-                        $job['progress_percent'] = 50.0;
+                        $job['stage'] = 'file_sync';
+                        $job['progress_percent'] = 85.0;
                     } else {
                         $job['stage'] = 'post_checks';
                         $job['progress_percent'] = 90.0;
@@ -157,7 +174,8 @@ class RestoreEngine
                     break; // Yield slice upon completing database import
                 } else {
                     $pct = $importResult['cursor']['progress_pct'] ?? 0;
-                    $job['progress_percent'] = round(10.0 + ($pct * 0.4), 1);
+                    $basePct = ($restoreMode === 'full') ? 45.0 : 10.0;
+                    $job['progress_percent'] = round($basePct + ($pct * 0.4), 1);
                     Logger::info("Database import slice progress: {$pct}% ({$counters['statements_executed']} statements).", $jobId, 'database_import');
                     break; // Yield slice
                 }
@@ -201,13 +219,19 @@ class RestoreEngine
                         $stageState['extract_cursor']['seen_paths'] = [];
                     }
 
-                    $job['stage'] = 'file_sync';
-                    $job['progress_percent'] = ($restoreMode === 'full') ? 85.0 : 80.0;
-                    Logger::info("File extraction to staging completed ({$counters['files_extracted']} files). Starting file synchronization to destination...", $jobId, 'file_extraction');
-                    break; // Yield slice so UI immediately reflects file_sync stage
+                    if ($restoreMode === 'full') {
+                        $job['stage'] = 'database_import';
+                        $job['progress_percent'] = 45.0;
+                        Logger::info("File extraction to staging completed ({$counters['files_extracted']} files). Starting database import...", $jobId, 'file_extraction');
+                    } else {
+                        $job['stage'] = 'file_sync';
+                        $job['progress_percent'] = 80.0;
+                        Logger::info("File extraction to staging completed ({$counters['files_extracted']} files). Starting file synchronization to destination...", $jobId, 'file_extraction');
+                    }
+                    break; // Yield slice
                 } else {
                     $pct = $extractResult['cursor']['progress_pct'] ?? 0;
-                    $basePct = ($restoreMode === 'full') ? 50.0 : 10.0;
+                    $basePct = 10.0;
                     $scale = ($restoreMode === 'full') ? 0.35 : 0.70;
                     $job['progress_percent'] = round($basePct + ($pct * $scale), 1);
                     Logger::info("File extraction slice progress: {$pct}% ({$counters['files_extracted']} files staged).", $jobId, 'file_extraction');
@@ -231,10 +255,13 @@ class RestoreEngine
 
                 if (!$syncResult['success']) {
                     $job['status'] = 'failed';
-                    $job['error_message'] = $syncResult['error'] ?? 'File synchronization failed.';
-                    $job['error_code'] = 'FILE_SYNC_ERROR';
+                    $job['error_message'] = ($syncResult['error'] ?? 'File synchronization failed.') . ' Staged recovery files have been preserved.';
+                    $job['error_code'] = !empty($syncResult['partial_files']) ? 'FILE_SYNC_PARTIAL_FAILURE' : 'FILE_SYNC_ERROR';
+                    if (!empty($syncResult['partial_files'])) {
+                        $stageState['partial_files'] = true;
+                    }
+                    $stageState['staging_preserved'] = true;
                     Logger::error("Restore file synchronization failed: " . $job['error_message'], $jobId, 'file_sync');
-                    FileRestorer::cleanupStaging($jobId);
                     break;
                 }
 
@@ -311,6 +338,10 @@ class RestoreEngine
         ]);
 
         if (in_array($job['status'], ['completed', 'failed', 'cancelled'], true)) {
+            if (function_exists('wp_cache_delete')) {
+                wp_cache_delete('cron', 'options');
+                wp_cache_delete('alloptions', 'options');
+            }
             wp_clear_scheduled_hook(\WBM\Jobs\BackgroundRunner::CRON_WORKER_HOOK, [$jobId]);
         }
 

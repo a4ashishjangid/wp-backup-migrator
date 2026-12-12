@@ -161,15 +161,25 @@ class SearchReplaceEngine
         $rows = $this->queryRows("SHOW FULL COLUMNS FROM `{$cleanTable}`");
 
         $textColumns = [];
-        $primaryKey = null;
+        $allColumns = [];
+        $colTypes = [];
+        $colNullable = [];
+        $pkColumns = [];
 
         foreach ($rows as $col) {
             $field = $col['Field'] ?? '';
             $type = strtolower($col['Type'] ?? '');
             $key = $col['Key'] ?? '';
+            $nullable = strtoupper((string) ($col['Null'] ?? '')) === 'YES';
 
-            if ($key === 'PRI' && $primaryKey === null) {
-                $primaryKey = $field;
+            if ($field !== '') {
+                $allColumns[] = $field;
+                $colTypes[$field] = $type;
+                $colNullable[$field] = $nullable;
+            }
+
+            if ($key === 'PRI' && $field !== '') {
+                $pkColumns[] = $field;
             }
 
             // Target text-based columns
@@ -181,10 +191,69 @@ class SearchReplaceEngine
             }
         }
 
+        $singlePk = (count($pkColumns) === 1) ? $pkColumns[0] : null;
+        $uniqueColumns = [];
+        if (empty($pkColumns) && !empty($allColumns)) {
+            $idxRows = $this->queryRows("SHOW INDEX FROM `{$cleanTable}` WHERE Non_unique = 0");
+            $byIndex = [];
+            $disqualified = [];
+            foreach ($idxRows as $idx) {
+                $keyName = (string) ($idx['Key_name'] ?? '');
+                if ($keyName === '') {
+                    continue;
+                }
+                $subPart = $idx['Sub_part'] ?? null;
+                $colName = (string) ($idx['Column_name'] ?? '');
+                $expr = $idx['Expression'] ?? null;
+                if (($subPart !== null && $subPart !== '' && (int) $subPart > 0) || $colName === '' || ($expr !== null && $expr !== '')) {
+                    $disqualified[$keyName] = true;
+                    continue;
+                }
+                $byIndex[$keyName][(int) ($idx['Seq_in_index'] ?? 0)] = $colName;
+            }
+            foreach ($byIndex as $keyName => $colsBySeq) {
+                if (!empty($disqualified[$keyName])) {
+                    continue;
+                }
+                ksort($colsBySeq);
+                $allNotNull = true;
+                foreach ($colsBySeq as $c) {
+                    if (!isset($colNullable[$c]) || $colNullable[$c]) {
+                        $allNotNull = false;
+                        break;
+                    }
+                }
+                if ($allNotNull && !empty($colsBySeq)) {
+                    $uniqueColumns = array_values($colsBySeq);
+                    break;
+                }
+            }
+        }
+
         return [
-            'text_columns' => $textColumns,
-            'primary_key'  => $primaryKey,
+            'text_columns'   => $textColumns,
+            'all_columns'    => $allColumns,
+            'col_types'      => $colTypes,
+            'primary_key'    => $singlePk,
+            'pk_columns'     => $pkColumns,
+            'unique_columns' => $uniqueColumns,
         ];
+    }
+
+    /**
+     * Format a column value for SQL comparison, preserving string types (never casting string PKs to int).
+     *
+     * @param mixed  $val
+     * @param string $colType
+     * @return string
+     */
+    private function formatKeyLiteral($val, string $colType): string
+    {
+        $baseType = preg_replace('/[\(\s].*$/', '', strtolower($colType));
+        if (in_array($baseType, ['tinyint', 'smallint', 'mediumint', 'int', 'bigint'], true) && is_numeric($val)) {
+            return (string) $val;
+        }
+        return $this->escape((string) $val);
     }
 
     /**
@@ -293,23 +362,25 @@ class SearchReplaceEngine
             $prefix = $state['prefix'] ?? null;
             $state['tables'] = $this->getEligibleTables($prefix);
             $state['table_index'] = 0;
-            $state['last_pk'] = 0;
+            $state['last_pk'] = null;
             $state['offset'] = 0;
             $state['tables_processed'] = 0;
             $state['rows_examined'] = 0;
             $state['rows_updated'] = 0;
             $state['cells_replaced'] = 0;
+            $state['warnings'] = [];
         }
 
         $tables          = $state['tables'];
         $totalTables     = count($tables);
         $tableIndex      = (int) ($state['table_index'] ?? 0);
-        $lastPk          = $state['last_pk'] ?? 0;
+        $lastPk          = array_key_exists('last_pk', $state) ? $state['last_pk'] : null;
         $offset          = (int) ($state['offset'] ?? 0);
         $tablesProcessed = (int) ($state['tables_processed'] ?? 0);
         $rowsExamined    = (int) ($state['rows_examined'] ?? 0);
         $rowsUpdated     = (int) ($state['rows_updated'] ?? 0);
         $cellsReplaced   = (int) ($state['cells_replaced'] ?? 0);
+        $warnings        = isset($state['warnings']) && is_array($state['warnings']) ? $state['warnings'] : [];
 
         $chunkSize = 250; // Bounded batch size
 
@@ -319,29 +390,56 @@ class SearchReplaceEngine
             $colInfo = $this->getTableColumns($cleanTable);
             $textCols = $colInfo['text_columns'];
             $pk = $colInfo['primary_key'];
+            $pkColumns = $colInfo['pk_columns'];
+            $uniqueColumns = $colInfo['unique_columns'];
+            $allColumns = $colInfo['all_columns'];
+            $colTypes = $colInfo['col_types'];
 
             if (empty($textCols)) {
                 $tableIndex++;
                 $tablesProcessed++;
-                $lastPk = 0;
+                $lastPk = null;
                 $offset = 0;
                 continue;
             }
 
-            // Query batch of rows
+            // Query batch of rows using keyset (single PK) or deterministic ORDER BY (composite/unique/full-row)
             if (!empty($pk)) {
                 $cleanPk = preg_replace('/[^a-zA-Z0-9_$]/', '', $pk);
-                $escapedPk = is_numeric($lastPk) ? (int)$lastPk : $this->escape((string)$lastPk);
-                $rows = $this->queryRows("SELECT * FROM `{$cleanTable}` WHERE `{$cleanPk}` > {$escapedPk} ORDER BY `{$cleanPk}` ASC LIMIT {$chunkSize}");
+                if ($lastPk !== null) {
+                    $escapedPk = $this->formatKeyLiteral($lastPk, $colTypes[$pk] ?? '');
+                    $rows = $this->queryRows("SELECT * FROM `{$cleanTable}` WHERE `{$cleanPk}` > {$escapedPk} ORDER BY `{$cleanPk}` ASC LIMIT {$chunkSize}");
+                } else {
+                    $rows = $this->queryRows("SELECT * FROM `{$cleanTable}` ORDER BY `{$cleanPk}` ASC LIMIT {$chunkSize}");
+                }
             } else {
-                $rows = $this->queryRows("SELECT * FROM `{$cleanTable}` LIMIT {$chunkSize} OFFSET {$offset}");
+                if (!empty($pkColumns)) {
+                    $orderCols = $pkColumns;
+                } elseif (!empty($uniqueColumns)) {
+                    $orderCols = $uniqueColumns;
+                } else {
+                    // Order by non-text columns first so text replacements do not shift sort order across slices
+                    $nonTextCols = array_values(array_diff($allColumns, $textCols));
+                    $orderCols = array_merge($nonTextCols, $textCols);
+                    if ($offset === 0) {
+                        $warnMsg = "Table `{$cleanTable}` has no primary or non-null unique key; exact-once processing cannot be guaranteed across slice boundaries if duplicate rows exist or sorted text columns are modified.";
+                        if (!in_array($warnMsg, $warnings, true)) {
+                            $warnings[] = $warnMsg;
+                        }
+                    }
+                }
+                $orderParts = array_map(function ($c) {
+                    return '`' . preg_replace('/[^a-zA-Z0-9_$]/', '', $c) . '` ASC';
+                }, $orderCols);
+                $orderSql = !empty($orderParts) ? (' ORDER BY ' . implode(', ', $orderParts)) : '';
+                $rows = $this->queryRows("SELECT * FROM `{$cleanTable}`{$orderSql} LIMIT {$chunkSize} OFFSET {$offset}");
             }
 
             if (empty($rows)) {
                 // Table finished
                 $tableIndex++;
                 $tablesProcessed++;
-                $lastPk = 0;
+                $lastPk = null;
                 $offset = 0;
                 continue;
             }
@@ -373,23 +471,29 @@ class SearchReplaceEngine
                     }
                     $setSql = implode(', ', $setParts);
 
-                    if (!empty($pk) && isset($row[$pk])) {
-                        $cleanPk = preg_replace('/[^a-zA-Z0-9_$]/', '', $pk);
-                        $escapedPkVal = is_numeric($row[$pk]) ? (int)$row[$pk] : $this->escape((string)$row[$pk]);
-                        $updateSql = "UPDATE `{$cleanTable}` SET {$setSql} WHERE `{$cleanPk}` = {$escapedPkVal} LIMIT 1";
-                    } else {
-                        // Fallback matching on first column value
-                        $firstCol = array_key_first($row);
-                        $cleanFirst = preg_replace('/[^a-zA-Z0-9_$]/', '', $firstCol);
-                        $escapedFirst = $this->escape((string)$row[$firstCol]);
-                        $updateSql = "UPDATE `{$cleanTable}` SET {$setSql} WHERE `{$cleanFirst}` = {$escapedFirst} LIMIT 1";
+                    $whereCols = !empty($pkColumns) ? $pkColumns : (!empty($uniqueColumns) ? $uniqueColumns : $allColumns);
+                    $whereParts = [];
+                    foreach ($whereCols as $wCol) {
+                        $cleanW = preg_replace('/[^a-zA-Z0-9_$]/', '', $wCol);
+                        if (!array_key_exists($wCol, $row) || $row[$wCol] === null) {
+                            $whereParts[] = "`{$cleanW}` IS NULL";
+                        } else {
+                            $whereParts[] = "`{$cleanW}` = " . $this->formatKeyLiteral($row[$wCol], $colTypes[$wCol] ?? '');
+                        }
                     }
 
-                    $this->execute($updateSql);
-                    $rowsUpdated++;
+                    if (!empty($whereParts)) {
+                        $whereSql = implode(' AND ', $whereParts);
+                        $updateSql = "UPDATE `{$cleanTable}` SET {$setSql} WHERE {$whereSql} LIMIT 1";
+                        if ($this->execute($updateSql)) {
+                            $rowsUpdated++;
+                        } else {
+                            $warnings[] = "Failed to update row in table `{$cleanTable}`.";
+                        }
+                    }
                 }
 
-                if (!empty($pk) && isset($row[$pk])) {
+                if (!empty($pk) && array_key_exists($pk, $row)) {
                     $lastPk = $row[$pk];
                 }
                 $offset++;
@@ -409,6 +513,7 @@ class SearchReplaceEngine
         $state['rows_examined']    = $rowsExamined;
         $state['rows_updated']     = $rowsUpdated;
         $state['cells_replaced']   = $cellsReplaced;
+        $state['warnings']         = $warnings;
 
         $currentTable = ($tableIndex < $totalTables) ? $tables[$tableIndex] : 'Completed';
 
@@ -422,6 +527,7 @@ class SearchReplaceEngine
             'rows_examined'    => $rowsExamined,
             'rows_updated'     => $rowsUpdated,
             'cells_replaced'   => $cellsReplaced,
+            'warnings'         => $warnings,
             'state'            => $state,
         ];
     }

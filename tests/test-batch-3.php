@@ -580,7 +580,16 @@ class Batch3TestSuite
         ExportState::delete($incompleteToken);
 
         // D. Cross-user access blocked (User 2 requesting User 1 export)
-        wp_set_current_user(2);
+        $createdTempUser2 = false;
+        $user2Id = 2;
+        if (!get_userdata($user2Id)) {
+            $tmpUid = wp_create_user('wbm_test_user2_' . wp_generate_password(4, false), wp_generate_password(12, true), 'wbm_b3_u2_' . time() . '@example.org');
+            if (!is_wp_error($tmpUid) && $tmpUid > 0) {
+                $user2Id = (int) $tmpUid;
+                $createdTempUser2 = true;
+            }
+        }
+        wp_set_current_user($user2Id);
         $crossReq = new WP_REST_Request('GET', '/wp-backup-migrator/v1/database/export/download');
         $crossReq->set_param('token', $data['token']);
         $crossRes = $controller->downloadDatabaseExport($crossReq);
@@ -592,6 +601,10 @@ class Batch3TestSuite
 
         // Revert to User 1
         wp_set_current_user(1);
+        if ($createdTempUser2) {
+            require_once ABSPATH . 'wp-admin/includes/user.php';
+            wp_delete_user($user2Id);
+        }
 
         // E. Authorized owner download succeeds
         $downloadReq = new WP_REST_Request('GET', '/wp-backup-migrator/v1/database/export/download');

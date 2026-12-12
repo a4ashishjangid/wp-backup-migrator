@@ -791,7 +791,7 @@ class Batch7TestSuite
             2 => ['pipe', 'w'],
         ];
 
-        $process = proc_open("\"{$phpBin}\" \"{$runnerScript}\"", $descriptorSpec, $pipes, dirname($scriptPath));
+        $process = proc_open([$phpBin, $runnerScript], $descriptorSpec, $pipes, dirname($scriptPath)); // argv array: no shell quoting (PHP 7.4+, Windows-safe, spaces OK)
         $stdout = stream_get_contents($pipes[1]);
         $stderr = stream_get_contents($pipes[2]);
         fclose($pipes[0]);

@@ -513,7 +513,12 @@ class ArchiveEngine
                                     if ((microtime(true) - $startTime) >= $budget) {
                                         @fflush($outFp);
                                         if ($entriesBuffer !== '') {
-                                            file_put_contents($entriesLog, $entriesBuffer, FILE_APPEND);
+                                            if (@file_put_contents($entriesLog, $entriesBuffer, FILE_APPEND) === false) {
+                                                $state['status'] = 'failed';
+                                                $state['partial_reason'] = 'entries_log_write_failed';
+                                                return $state;
+                                            }
+                                            $entriesBuffer = '';
                                         }
                                         return $state;
                                     }
@@ -574,16 +579,32 @@ class ArchiveEngine
                         $state['current_rolling_sha256'] = '';
 
                         if (strlen($entriesBuffer) >= 32768) {
-                            file_put_contents($entriesLog, $entriesBuffer, FILE_APPEND);
+                            if (@file_put_contents($entriesLog, $entriesBuffer, FILE_APPEND) === false) {
+                                $state['status'] = 'failed';
+                                $state['partial_reason'] = 'entries_log_write_failed';
+                                return $state;
+                            }
                             $entriesBuffer = '';
                         }
                     }
 
                     if ($entriesBuffer !== '') {
-                        file_put_contents($entriesLog, $entriesBuffer, FILE_APPEND);
+                        if (@file_put_contents($entriesLog, $entriesBuffer, FILE_APPEND) === false) {
+                            $state['status'] = 'failed';
+                            $state['partial_reason'] = 'entries_log_write_failed';
+                            return $state;
+                        }
+                        $entriesBuffer = '';
                     }
-                    @fflush($outFp);
+                    if (!@fflush($outFp)) {
+                        $state['status'] = 'failed';
+                        $state['partial_reason'] = 'wbma_flush_failed';
+                        return $state;
+                    }
                 } finally {
+                    if ($entriesBuffer !== '') {
+                        @file_put_contents($entriesLog, $entriesBuffer, FILE_APPEND);
+                    }
                     @fclose($outFp);
                     @fclose($idxFp);
                 }
@@ -701,12 +722,46 @@ class ArchiveEngine
                     }
                 }
 
-                if (file_exists($activePartFile)) {
-                    @rename($activePartFile, $state['archive_file']);
+                if (!file_exists($activePartFile)) {
+                    $state['status'] = 'failed';
+                    $state['partial_reason'] = 'final_archive_part_missing';
+                    return $state;
                 }
 
-                $state['package_size'] = (int) @filesize($state['archive_file']);
-                // Bounded O(1) structural fingerprint derived from verified manifest/footer metadata (not a whole-archive SHA-256)
+                $destArchive = $state['archive_file'];
+                $prevBackup = null;
+                if (file_exists($destArchive)) {
+                    $prevBackup = $destArchive . '.wbm_prev_' . bin2hex(random_bytes(4));
+                    if (!@rename($destArchive, $prevBackup)) {
+                        $state['status'] = 'failed';
+                        $state['partial_reason'] = 'final_archive_backup_failed';
+                        return $state;
+                    }
+                }
+
+                if (!@rename($activePartFile, $destArchive)) {
+                    if ($prevBackup !== null && file_exists($prevBackup)) {
+                        @rename($prevBackup, $destArchive);
+                    }
+                    $state['status'] = 'failed';
+                    $state['partial_reason'] = 'final_archive_rename_failed';
+                    return $state;
+                }
+
+                $cleanupWarnings = isset($state['cleanup_warnings']) && is_array($state['cleanup_warnings']) ? $state['cleanup_warnings'] : [];
+                if ($prevBackup !== null && file_exists($prevBackup) && !@unlink($prevBackup)) {
+                    $cleanupWarnings[] = 'Failed to remove previous archive backup: ' . basename($prevBackup);
+                }
+
+                $pkgSize = @filesize($destArchive);
+                if ($pkgSize === false) {
+                    $state['status'] = 'failed';
+                    $state['partial_reason'] = 'final_archive_stat_failed';
+                    return $state;
+                }
+
+                $state['package_size'] = (int) $pkgSize;
+                // Bounded O(1) structural fingerprint derived from verified manifest/footer metadata
                 $state['package_fingerprint'] = hash(
                     'sha256',
                     $state['archive_offset'] . '|' . ($state['manifest_offset'] ?? 0) . '|' . $state['dir_count'] . '|' . $state['processed_files'] . '|' . ($state['last_frame_crc32b'] ?? '')
@@ -715,12 +770,19 @@ class ArchiveEngine
                 $state['status'] = 'completed';
                 $state['phase'] = 'completed';
 
-                // Cleanup intermediate files
+                // Cleanup intermediate files safely with failure reporting
                 foreach ([$state['sql_file'], $state['scan_index_file'], $entriesLog] as $tmpFile) {
                     if (!empty($tmpFile) && file_exists($tmpFile) && !is_link($tmpFile)) {
-                        @unlink($tmpFile);
+                        if (!@unlink($tmpFile)) {
+                            $wMsg = 'Failed to remove temporary archive artifact: ' . basename($tmpFile);
+                            $cleanupWarnings[] = $wMsg;
+                            if (class_exists('\WBM\Core\Logger')) {
+                                \WBM\Core\Logger::warning($wMsg, $state['job_id'] ?? null, 'archive_build');
+                            }
+                        }
                     }
                 }
+                $state['cleanup_warnings'] = $cleanupWarnings;
             }
         } finally {
             $state['elapsed_seconds'] += microtime(true) - $startTime;
@@ -754,6 +816,10 @@ class ArchiveEngine
         @unlink($partFile);
         if (!empty($state['scan_index_file']) && file_exists($state['scan_index_file'])) {
             @unlink($state['scan_index_file']);
+        }
+        $entriesLog = dirname($partFile) . '/wbma_entries_' . ($state['token'] ?? '') . '.jsonl';
+        if (!empty($state['token']) && file_exists($entriesLog)) {
+            @unlink($entriesLog);
         }
         $state['phase'] = 'init';
         $state['queue'] = [''];

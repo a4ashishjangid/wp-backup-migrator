@@ -225,6 +225,8 @@ class Batch11TestSuite
         $dbDiag = DiagnosticEngine::checkDatabaseAndSchema();
 
         $this->assert('Database connectivity check passes', isset($dbDiag['db_connection']) && $dbDiag['db_connection']['status'] === 'pass');
+        $this->assert('Database engine check reports MySQL or MariaDB', isset($dbDiag['db_engine']) && in_array($dbDiag['db_engine']['value'], ['MySQL', 'MariaDB'], true));
+        $this->assert('detectDatabaseEngine identifies MariaDB and MySQL', DiagnosticEngine::detectDatabaseEngine('10.11.6-MariaDB') === 'MariaDB' && DiagnosticEngine::detectDatabaseEngine('8.0.37') === 'MySQL');
         $this->assert('Plugin schema tables verification check passes', isset($dbDiag['schema_tables']) && $dbDiag['schema_tables']['status'] === 'pass');
         $this->assert('Schema check confirms all 3 tables verified', strpos($dbDiag['schema_tables']['value'], 'All 3 Tables') !== false);
     }

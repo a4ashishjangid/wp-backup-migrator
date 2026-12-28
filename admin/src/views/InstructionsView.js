@@ -42,7 +42,7 @@ function CopyableCodeBlock({ title, description, flags, code }) {
     );
 }
 
-export default function InstructionsView({ onNavigate }) {
+export default function InstructionsView({ onNavigate, activeJob = null }) {
     const [activeSection, setActiveSection] = useState('overview');
     const appData = window.wbmData || {};
     const version = appData.version || '0.1.0-alpha';
@@ -95,8 +95,13 @@ export default function InstructionsView({ onNavigate }) {
                         <Button isSecondary onClick={() => onNavigate('diagnostics')}>
                             {__('Run Diagnostics', 'wp-backup-migrator')}
                         </Button>
-                        <Button isPrimary onClick={() => onNavigate('create-backup')}>
-                            {__('New Backup', 'wp-backup-migrator')}
+                        <Button
+                            isPrimary
+                            onClick={() => onNavigate('create-backup')}
+                            disabled={!!activeJob}
+                            title={activeJob ? __('A backup is already in progress. Please wait until it completes.', 'wp-backup-migrator') : undefined}
+                        >
+                            {activeJob ? __('Backup In Progress', 'wp-backup-migrator') : __('New Backup', 'wp-backup-migrator')}
                         </Button>
                     </div>
                 )}

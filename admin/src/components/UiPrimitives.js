@@ -254,15 +254,26 @@ export function SegmentedTabs({ tabs, activeTab, onChange }) {
 /**
  * Consistent empty state block.
  */
-export function EmptyState({ title, description, actionLabel, onAction }) {
+export function EmptyState({ title, description, actionLabel, onAction, actionDisabled = false, actionTitle, actionNote }) {
     return (
         <div className="wbm-empty-state">
             <div className="wbm-empty-state-title">{title}</div>
             {description && <p className="wbm-empty-state-desc">{description}</p>}
             {actionLabel && onAction && (
-                <Button isPrimary onClick={onAction} style={{ marginTop: '12px' }}>
+                <Button
+                    isPrimary
+                    onClick={onAction}
+                    disabled={!!actionDisabled}
+                    title={actionTitle}
+                    style={{ marginTop: '12px' }}
+                >
                     {actionLabel}
                 </Button>
+            )}
+            {actionNote && (
+                <p style={{ margin: '8px 0 0', fontSize: '12px', color: 'var(--wbm-warning, #b45309)' }}>
+                    {actionNote}
+                </p>
             )}
         </div>
     );

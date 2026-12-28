@@ -135,7 +135,7 @@ function FileTreeViewer({ tree }) {
     );
 }
 
-export default function CreateBackupView({ onNavigate }) {
+export default function CreateBackupView({ onNavigate, activeJob = null }) {
     const [viewStage, setViewStage] = useState('config');
 
     // Configuration State
@@ -179,22 +179,25 @@ export default function CreateBackupView({ onNavigate }) {
 
     const checkActiveJobs = async () => {
         try {
-            const res = await fetch(`${restUrl}jobs`, {
+            const res = await fetch(`${restUrl}jobs?active=1`, {
                 headers: { 'X-WP-Nonce': nonce },
+                cache: 'no-store',
             });
             if (!res.ok) return;
             const data = await res.json();
             const jobs = data.jobs || [];
-            const active = jobs.find((j) => ['queued', 'preflight', 'in_progress', 'cancel_requested'].includes(j.status));
-            setActiveBackupJob(active || null);
+            setActiveBackupJob(jobs[0] || null);
         } catch (err) {
             // Non-critical; backend 409 check still enforces single active backup
         }
     };
 
     useEffect(() => {
+        if (activeJob) {
+            setActiveBackupJob(activeJob);
+        }
         checkActiveJobs();
-    }, []);
+    }, [activeJob?.job_id, activeJob?.status]);
 
     useEffect(() => {
         if (!activeBackupJob) return;

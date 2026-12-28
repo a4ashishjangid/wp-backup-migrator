@@ -5,7 +5,7 @@ Tags: backup, restore, migration, migrator, database backup, wp-cli
 Requires at least: 5.9
 Tested up to: 6.6
 Requires PHP: 7.4
-Stable tag: 0.0.2
+Stable tag: 0.0.3
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -148,6 +148,10 @@ No. `--root_path` only redirects the destination directory for filesystem extrac
 Schedules are evaluated against your WordPress **Settings → General → Timezone** (`wp_timezone()`). Both your local browser **Current Time** and WordPress **Server Time** are shown live in the Scheduling screen.
 
 == Changelog ==
+
+= 0.0.3 =
+* Fixed Backups page active job visibility by adding `GET /jobs?active=1` (`JobManager::getActiveJobs()`) with `cache: 'no-store'` and automatic polling for newly started background jobs.
+* Disabled **New Backup** and **Create First Backup** buttons across Header, Dashboard, Backups, New Backup, and Instructions with clear status messaging whenever a backup job is queued or running.
 
 = 0.0.2 =
 * Added native append-only chunked `.wbma` archive format (`WbmArchiveWriter`, `WbmArchiveReader`) with 1 MiB chunking, CRC32b chunk validation, bounded rolling SHA-256 verification, and crash-safe checkpoint recovery for multi-GB backups while preserving legacy `.zip` restore compatibility.

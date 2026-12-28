@@ -354,115 +354,133 @@ class WbmArchiveReader
             ];
         }
 
+        $manifest = self::readManifest($path);
+        if (
+            !is_array($manifest)
+            || empty($manifest['manifest_version'])
+            || !is_string($manifest['manifest_version'])
+            || !isset($manifest['package'])
+            || !is_array($manifest['package'])
+            || !isset($manifest['entries'])
+            || !is_array($manifest['entries'])
+        ) {
+            return [
+                'valid'    => false,
+                'done'     => true,
+                'errors'   => ['Missing, malformed, or incomplete manifest inside .wbma archive.'],
+                'manifest' => null,
+                'stats'    => [],
+                'cursor'   => $cursor,
+            ];
+        }
+
+        $manifestEntries = [];
+        $manifestErrors = [];
+        foreach ($manifest['entries'] as $idx => $entry) {
+            if (!is_array($entry) || empty($entry['name']) || !is_string($entry['name'])) {
+                $manifestErrors[] = "Malformed manifest entry at index {$idx}.";
+                break;
+            }
+            if (!self::isSafeRelativePath($entry['name'])) {
+                $manifestErrors[] = 'Unsafe path in manifest entry: ' . $entry['name'];
+                break;
+            }
+            $norm = strtolower(str_replace('\\', '/', trim($entry['name'], '/\\')));
+            if (isset($manifestEntries[$norm])) {
+                $manifestErrors[] = "Duplicate or conflicting manifest entry: `{$entry['name']}`";
+                break;
+            }
+            if (!isset($entry['size']) || !is_numeric($entry['size']) || (int) $entry['size'] < 0) {
+                $manifestErrors[] = "Invalid declared size in manifest for `{$entry['name']}`.";
+                break;
+            }
+            if (isset($entry['sha256']) && $entry['sha256'] !== '' && !preg_match('/^[a-f0-9]{64}$/i', (string) $entry['sha256'])) {
+                $manifestErrors[] = "Invalid SHA-256 format in manifest for `{$entry['name']}`.";
+                break;
+            }
+            if (isset($entry['rolling_sha256']) && $entry['rolling_sha256'] !== '' && !preg_match('/^[a-f0-9]{64}$/i', (string) $entry['rolling_sha256'])) {
+                $manifestErrors[] = "Invalid rolling SHA-256 format in manifest for `{$entry['name']}`.";
+                break;
+            }
+            $manifestEntries[$norm] = [
+                'name'           => $entry['name'],
+                'size'           => (int) $entry['size'],
+                'sha256'         => isset($entry['sha256']) ? strtolower((string) $entry['sha256']) : '',
+                'rolling_sha256' => isset($entry['rolling_sha256']) ? strtolower((string) $entry['rolling_sha256']) : '',
+            ];
+        }
+
+        if (empty($manifestErrors) && !empty($manifest['package']['has_database']) && isset($manifest['package']['database']) && is_array($manifest['package']['database'])) {
+            $dbMeta = $manifest['package']['database'];
+            if (isset($dbMeta['size_bytes']) && (!is_numeric($dbMeta['size_bytes']) || (int) $dbMeta['size_bytes'] < 0)) {
+                $manifestErrors[] = 'Invalid database size_bytes in manifest.';
+            } elseif (!empty($dbMeta['sha256']) && !preg_match('/^[a-f0-9]{64}$/i', (string) $dbMeta['sha256'])) {
+                $manifestErrors[] = 'Invalid database sha256 format in manifest.';
+            }
+        }
+
+        if (!empty($manifestErrors)) {
+            return [
+                'valid'    => false,
+                'done'     => true,
+                'errors'   => $manifestErrors,
+                'manifest' => $manifest,
+                'stats'    => [],
+                'cursor'   => $cursor,
+            ];
+        }
+
         if (empty($cursor['initialized'])) {
-            $manifest = self::readManifest($path);
-            if (
-                !is_array($manifest)
-                || empty($manifest['manifest_version'])
-                || !is_string($manifest['manifest_version'])
-                || !isset($manifest['package'])
-                || !is_array($manifest['package'])
-                || !isset($manifest['entries'])
-                || !is_array($manifest['entries'])
-            ) {
-                return [
-                    'valid'    => false,
-                    'done'     => true,
-                    'errors'   => ['Missing, malformed, or incomplete manifest inside .wbma archive.'],
-                    'manifest' => null,
-                    'stats'    => [],
-                    'cursor'   => $cursor,
-                ];
-            }
-
-            $manifestEntries = [];
-            $manifestErrors = [];
-            foreach ($manifest['entries'] as $idx => $entry) {
-                if (!is_array($entry) || empty($entry['name']) || !is_string($entry['name'])) {
-                    $manifestErrors[] = "Malformed manifest entry at index {$idx}.";
-                    break;
-                }
-                if (!self::isSafeRelativePath($entry['name'])) {
-                    $manifestErrors[] = 'Unsafe path in manifest entry: ' . $entry['name'];
-                    break;
-                }
-                $norm = strtolower(str_replace('\\', '/', trim($entry['name'], '/\\')));
-                if (isset($manifestEntries[$norm])) {
-                    $manifestErrors[] = "Duplicate or conflicting manifest entry: `{$entry['name']}`";
-                    break;
-                }
-                if (!isset($entry['size']) || !is_numeric($entry['size']) || (int) $entry['size'] < 0) {
-                    $manifestErrors[] = "Invalid declared size in manifest for `{$entry['name']}`.";
-                    break;
-                }
-                if (isset($entry['sha256']) && $entry['sha256'] !== '' && !preg_match('/^[a-f0-9]{64}$/i', (string) $entry['sha256'])) {
-                    $manifestErrors[] = "Invalid SHA-256 format in manifest for `{$entry['name']}`.";
-                    break;
-                }
-                if (isset($entry['rolling_sha256']) && $entry['rolling_sha256'] !== '' && !preg_match('/^[a-f0-9]{64}$/i', (string) $entry['rolling_sha256'])) {
-                    $manifestErrors[] = "Invalid rolling SHA-256 format in manifest for `{$entry['name']}`.";
-                    break;
-                }
-                $manifestEntries[$norm] = [
-                    'name'           => $entry['name'],
-                    'size'           => (int) $entry['size'],
-                    'sha256'         => isset($entry['sha256']) ? strtolower((string) $entry['sha256']) : '',
-                    'rolling_sha256' => isset($entry['rolling_sha256']) ? strtolower((string) $entry['rolling_sha256']) : '',
-                ];
-            }
-
-            if (empty($manifestErrors) && !empty($manifest['package']['has_database']) && isset($manifest['package']['database']) && is_array($manifest['package']['database'])) {
-                $dbMeta = $manifest['package']['database'];
-                if (isset($dbMeta['size_bytes']) && (!is_numeric($dbMeta['size_bytes']) || (int) $dbMeta['size_bytes'] < 0)) {
-                    $manifestErrors[] = 'Invalid database size_bytes in manifest.';
-                } elseif (!empty($dbMeta['sha256']) && !preg_match('/^[a-f0-9]{64}$/i', (string) $dbMeta['sha256'])) {
-                    $manifestErrors[] = 'Invalid database sha256 format in manifest.';
-                }
-            }
-
-            if (!empty($manifestErrors)) {
-                return [
-                    'valid'    => false,
-                    'done'     => true,
-                    'errors'   => $manifestErrors,
-                    'manifest' => $manifest,
-                    'stats'    => [],
-                    'cursor'   => $cursor,
-                ];
-            }
-
+            $seenFile = $path . '.valseen.' . bin2hex(random_bytes(4));
             $cursor = [
-                'initialized'      => true,
-                'offset'           => self::HEADER_SIZE,
-                'manifest_offset'  => $meta['manifest_offset'],
-                'expected_dirs'    => $meta['dir_count'],
-                'expected_files'   => $meta['file_count'],
-                'dir_count'        => 0,
-                'file_count'       => 0,
-                'in_stream'        => null, // null|'file'|'db'
-                'current_key'      => '',
-                'current_name'     => '',
-                'expected_chunks'  => 0,
-                'expected_bytes'   => 0,
+                'initialized'         => true,
+                'offset'              => self::HEADER_SIZE,
+                'manifest_offset'     => $meta['manifest_offset'],
+                'expected_dirs'       => $meta['dir_count'],
+                'expected_files'      => $meta['file_count'],
+                'dir_count'           => 0,
+                'file_count'          => 0,
+                'in_stream'           => null, // null|'file'|'db'
+                'current_key'         => '',
+                'current_name'        => '',
+                'expected_chunks'     => 0,
+                'expected_bytes'      => 0,
                 'chunk_index'         => 0,
                 'stream_bytes'        => 0,
                 'stream_start_offset' => 0,
                 'rolling_sha'         => hash('sha256', ''),
-                'strict_entries'   => (!empty($manifestEntries) || isset($manifest['package']['filesystem'])),
-                'seen_paths'       => [],
-                'manifest_entries' => $manifestEntries,
-                'matched_entries'  => [],
-                'manifest'         => $manifest,
+                'strict_entries'      => (!empty($manifestEntries) || isset($manifest['package']['filesystem'])),
+                'seen_file'           => $seenFile,
             ];
         }
 
+        $seenFile = isset($cursor['seen_file']) ? (string) $cursor['seen_file'] : '';
+        $seenPaths = [];
+        $matchedEntries = [];
+        if ($seenFile !== '' && file_exists($seenFile)) {
+            $lines = @file($seenFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+            if (is_array($lines)) {
+                foreach ($lines as $line) {
+                    if (strncmp($line, 'S:', 2) === 0) {
+                        $seenPaths[substr($line, 2)] = true;
+                    } elseif (strncmp($line, 'M:', 2) === 0) {
+                        $matchedEntries[substr($line, 2)] = true;
+                    }
+                }
+            }
+        }
+        $newStateLines = [];
+
         $fp = @fopen($path, 'rb');
         if (!$fp) {
+            if ($seenFile !== '' && file_exists($seenFile)) {
+                @unlink($seenFile);
+            }
             return [
                 'valid'    => false,
                 'done'     => true,
                 'errors'   => ['Unable to open .wbma archive for validation.'],
-                'manifest' => $cursor['manifest'] ?? null,
+                'manifest' => $manifest,
                 'stats'    => [],
                 'cursor'   => $cursor,
             ];
@@ -480,12 +498,15 @@ class WbmArchiveReader
             while ((int) ftell($fp) < $manifestOffset) {
                 $elapsed = microtime(true) - $startTime;
                 if ($processedInSlice > 0 && $elapsed >= $budget) {
+                    if ($seenFile !== '' && !empty($newStateLines)) {
+                        @file_put_contents($seenFile, implode("\n", $newStateLines) . "\n", FILE_APPEND | LOCK_EX);
+                    }
                     $cursor['offset'] = (int) ftell($fp);
                     return [
                         'valid'    => true,
                         'done'     => false,
                         'errors'   => [],
-                        'manifest' => $cursor['manifest'],
+                        'manifest' => null,
                         'stats'    => [
                             'offset'          => $cursor['offset'],
                             'manifest_offset' => $manifestOffset,
@@ -548,11 +569,12 @@ class WbmArchiveReader
                         break;
                     }
                     $normKey = strtolower(str_replace('\\', '/', trim($relPath, '/\\')));
-                    if (isset($cursor['seen_paths'][$normKey])) {
+                    if (isset($seenPaths[$normKey])) {
                         $errors[] = "Duplicate archive path: `{$relPath}`";
                         break;
                     }
-                    $cursor['seen_paths'][$normKey] = true;
+                    $seenPaths[$normKey] = true;
+                    $newStateLines[] = 'S:' . $normKey;
                     $cursor['in_stream'] = 'file';
                     $cursor['current_key'] = $normKey;
                     $cursor['current_name'] = $relPath;
@@ -662,11 +684,11 @@ class WbmArchiveReader
                         $fKey = $cursor['current_key'];
                         $fName = $cursor['current_name'];
                         if (!empty($cursor['strict_entries'])) {
-                            if (!isset($cursor['manifest_entries'][$fKey])) {
+                            if (!isset($manifestEntries[$fKey])) {
                                 $errors[] = "Unmanifested file in archive: `{$fName}`.";
                                 break;
                             }
-                            $mEntry = $cursor['manifest_entries'][$fKey];
+                            $mEntry = $manifestEntries[$fKey];
                             if ((int) $mEntry['size'] !== (int) $cursor['stream_bytes']) {
                                 $errors[] = "Declared file size mismatch for `{$fName}` (manifest {$mEntry['size']}, archive {$cursor['stream_bytes']}).";
                                 break;
@@ -679,11 +701,12 @@ class WbmArchiveReader
                                 $errors[] = "Manifest rolling SHA-256 mismatch for `{$fName}`.";
                                 break;
                             }
-                            $cursor['matched_entries'][$fKey] = true;
+                            $matchedEntries[$fKey] = true;
+                            $newStateLines[] = 'M:' . $fKey;
                         }
                         $cursor['file_count']++;
                     } else {
-                        $dbMeta = $cursor['manifest']['package']['database'] ?? null;
+                        $dbMeta = $manifest['package']['database'] ?? null;
                         if (is_array($dbMeta)) {
                             if (isset($dbMeta['size_bytes']) && (int) $dbMeta['size_bytes'] > 0 && (int) $dbMeta['size_bytes'] !== (int) $cursor['stream_bytes']) {
                                 $errors[] = "Declared database size mismatch (manifest {$dbMeta['size_bytes']}, archive {$cursor['stream_bytes']}).";
@@ -718,8 +741,8 @@ class WbmArchiveReader
                     $cursor['file_count']
                 );
             } else {
-                foreach ($cursor['manifest_entries'] as $mKey => $mInfo) {
-                    if (empty($cursor['matched_entries'][$mKey])) {
+                foreach ($manifestEntries as $mKey => $mInfo) {
+                    if (empty($matchedEntries[$mKey])) {
                         $errors[] = "Manifest entry missing from archive: `{$mInfo['name']}`.";
                         break;
                     }
@@ -727,11 +750,15 @@ class WbmArchiveReader
             }
         }
 
+        if ($seenFile !== '' && file_exists($seenFile)) {
+            @unlink($seenFile);
+        }
+
         return [
             'valid'    => empty($errors),
             'done'     => true,
             'errors'   => $errors,
-            'manifest' => $cursor['manifest'],
+            'manifest' => $manifest,
             'stats'    => [
                 'dir_count'  => $cursor['dir_count'],
                 'file_count' => $cursor['file_count'],

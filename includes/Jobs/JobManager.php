@@ -220,16 +220,18 @@ class JobManager
         $limit = max(1, min(100, (int) $limit));
         $offset = max(0, (int) $offset);
 
+        $cols = 'job_id, package_id, name, type, status, stage, progress_percent, progress_counters, options, error_message, error_code, warnings, user_id, created_at, started_at, updated_at, completed_at';
+
         if ($status) {
             $sql = $wpdb->prepare(
-                "SELECT * FROM {$tableJobs} WHERE status = %s ORDER BY created_at DESC LIMIT %d OFFSET %d",
+                "SELECT {$cols} FROM {$tableJobs} WHERE status = %s ORDER BY created_at DESC LIMIT %d OFFSET %d",
                 $status,
                 $limit,
                 $offset
             );
         } else {
             $sql = $wpdb->prepare(
-                "SELECT * FROM {$tableJobs} ORDER BY created_at DESC LIMIT %d OFFSET %d",
+                "SELECT {$cols} FROM {$tableJobs} ORDER BY created_at DESC LIMIT %d OFFSET %d",
                 $limit,
                 $offset
             );
@@ -262,8 +264,9 @@ class JobManager
             return [];
         }
 
+        $cols = 'job_id, package_id, name, type, status, stage, progress_percent, progress_counters, options, error_message, error_code, warnings, user_id, created_at, started_at, updated_at, completed_at';
         $rows = $wpdb->get_results(
-            "SELECT * FROM {$tableJobs} WHERE status IN ('queued', 'preflight', 'in_progress', 'cancel_requested') ORDER BY created_at ASC",
+            "SELECT {$cols} FROM {$tableJobs} WHERE status IN ('queued', 'preflight', 'in_progress', 'cancel_requested') ORDER BY created_at ASC",
             ARRAY_A
         );
 

@@ -1347,7 +1347,10 @@ class WbmStandaloneInstaller
         if (!empty($modeAdditions)) {
             $newMode = $curMode !== '' ? ($curMode . ',' . implode(',', $modeAdditions)) : implode(',', $modeAdditions);
             @$conn->query("SET SESSION sql_mode = '" . $conn->real_escape_string($newMode) . "'");
+        } else {
+            $newMode = $curMode;
         }
+        $strictSqlMode = $newMode;
 
         $conn->query("SET FOREIGN_KEY_CHECKS=0");
         $ddlWarnings = [];
@@ -1428,10 +1431,7 @@ class WbmStandaloneInstaller
                             $currentStmt = '';
                             if ($stmtToExecute !== '' && !preg_match('/^-- WBM_TABLE_CREATION_END/i', $stmtToExecute)) {
                                 $stmtToExecute = $this->adaptSqlStatementForInstaller($stmtToExecute, $destCapabilities, $overrideCharset, $overrideCollation, $ddlWarnings);
-                                $res = $conn->query($stmtToExecute);
-                                if (!$res && $conn->errno) {
-                                    throw new \RuntimeException("SQL execution error: " . $this->sanitizeDbError($conn->error));
-                                }
+                                $this->executeInstallerSqlStatement($conn, $stmtToExecute, $strictSqlMode, $ddlWarnings);
                                 $statementsRun++;
                             }
                             $lastCompletedOffset = $lineStartOffset + $i + 1;
@@ -1451,10 +1451,7 @@ class WbmStandaloneInstaller
                 $stmtToExecute = trim($currentStmt);
                 if ($stmtToExecute !== '' && !preg_match('/^-- WBM_TABLE_CREATION_END/i', $stmtToExecute)) {
                     $stmtToExecute = $this->adaptSqlStatementForInstaller($stmtToExecute, $destCapabilities, $overrideCharset, $overrideCollation, $ddlWarnings);
-                    $res = $conn->query($stmtToExecute);
-                    if (!$res && $conn->errno) {
-                        throw new \RuntimeException("SQL execution error: " . $this->sanitizeDbError($conn->error));
-                    }
+                    $this->executeInstallerSqlStatement($conn, $stmtToExecute, $strictSqlMode, $ddlWarnings);
                     $statementsRun++;
                 }
                 $lastCompletedOffset = ftell($fp);
@@ -1500,6 +1497,47 @@ class WbmStandaloneInstaller
                 'progress'   => $overallProgress,
                 'message'    => "Importing database ({$pct}% processed, {$statementsRun} statements)...",
             ]);
+        }
+    }
+
+    /**
+     * Execute a single SQL statement during standalone import, retrying Error 1406
+     * (legacy oversized column values from non-strict source servers) without strict mode
+     * while preserving strict charset validation (e.g. Error 1366).
+     *
+     * @param \mysqli $conn
+     * @param string  $stmtToExecute
+     * @param string  $strictSqlMode
+     * @param array   $ddlWarnings
+     * @return void
+     */
+    private function executeInstallerSqlStatement(\mysqli $conn, string $stmtToExecute, string $strictSqlMode, array &$ddlWarnings): void
+    {
+        $res = $conn->query($stmtToExecute);
+        if (!$res && (int) $conn->errno === 1406) {
+            $origErr = $this->sanitizeDbError($conn->error);
+            $nonStrictParts = array_filter(
+                array_map('trim', explode(',', $strictSqlMode)),
+                static function ($m) {
+                    return $m !== '' && strcasecmp($m, 'STRICT_TRANS_TABLES') !== 0 && strcasecmp($m, 'STRICT_ALL_TABLES') !== 0;
+                }
+            );
+            $relaxedMode = !empty($nonStrictParts) ? implode(',', $nonStrictParts) : 'NO_AUTO_VALUE_ON_ZERO';
+
+            try {
+                @$conn->query("SET SESSION sql_mode = '" . $conn->real_escape_string($relaxedMode) . "'");
+                $res = $conn->query($stmtToExecute);
+                if ($res) {
+                    $ddlWarnings[] = "Legacy oversized column value truncated during import ({$origErr}).";
+                    return;
+                }
+            } finally {
+                @$conn->query("SET SESSION sql_mode = '" . $conn->real_escape_string($strictSqlMode) . "'");
+            }
+        }
+
+        if (!$res && $conn->errno) {
+            throw new \RuntimeException("SQL execution error: " . $this->sanitizeDbError($conn->error));
         }
     }
 

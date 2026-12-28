@@ -4,7 +4,7 @@ import { __, sprintf } from '@wordpress/i18n';
 import LoadingState from '../components/LoadingState';
 import { StatCard, StatusBadge, EmptyState } from '../components/UiPrimitives';
 
-export default function DashboardView({ onNavigate }) {
+export default function DashboardView({ onNavigate, activeJob = null }) {
     const [data, setData] = useState(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
@@ -170,6 +170,9 @@ export default function DashboardView({ onNavigate }) {
                                 description={__('Run a pre-backup scan and create your first backup package.', 'wp-backup-migrator')}
                                 actionLabel={__('Create First Backup', 'wp-backup-migrator')}
                                 onAction={() => onNavigate('create-backup')}
+                                actionDisabled={activeJobs.length > 0 || !!activeJob}
+                                actionTitle={(activeJobs.length > 0 || activeJob) ? __('A backup is already in progress. Please wait until it completes.', 'wp-backup-migrator') : undefined}
+                                actionNote={(activeJobs.length > 0 || activeJob) ? __('A backup is currently running. Creating a new backup is disabled until the active job finishes.', 'wp-backup-migrator') : undefined}
                             />
                         )}
                     </CardBody>

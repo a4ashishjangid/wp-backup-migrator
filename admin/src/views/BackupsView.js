@@ -4,7 +4,7 @@ import { __, sprintf } from '@wordpress/i18n';
 import { BulkActionBar, PaginationBar } from '../components/TableControls';
 import { StatusBadge, ConfirmationDialog, ActionMenu, EmptyState } from '../components/UiPrimitives';
 
-export default function BackupsView({ onNavigate }) {
+export default function BackupsView({ onNavigate, activeJob = null }) {
     const [packages, setPackages] = useState([]);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
@@ -147,10 +147,11 @@ export default function BackupsView({ onNavigate }) {
         setLoading(true);
         setError(null);
         try {
-            const [pkgRes, jobsRes, orphanRes] = await Promise.all([
-                fetch(`${restUrl}packages`, { headers: { 'X-WP-Nonce': nonce } }),
-                fetch(`${restUrl}jobs?limit=15`, { headers: { 'X-WP-Nonce': nonce } }),
-                fetch(`${restUrl}system/orphans`, { headers: { 'X-WP-Nonce': nonce } }).catch(() => null),
+            const [pkgRes, jobsRes, activeJobsRes, orphanRes] = await Promise.all([
+                fetch(`${restUrl}packages`, { headers: { 'X-WP-Nonce': nonce }, cache: 'no-store' }),
+                fetch(`${restUrl}jobs?limit=15`, { headers: { 'X-WP-Nonce': nonce }, cache: 'no-store' }),
+                fetch(`${restUrl}jobs?active=1`, { headers: { 'X-WP-Nonce': nonce }, cache: 'no-store' }).catch(() => null),
+                fetch(`${restUrl}system/orphans`, { headers: { 'X-WP-Nonce': nonce }, cache: 'no-store' }).catch(() => null),
             ]);
             if (orphanRes && orphanRes.ok) {
                 const oData = await orphanRes.json();
@@ -163,13 +164,23 @@ export default function BackupsView({ onNavigate }) {
             const data = await pkgRes.json();
             setPackages(data.packages || []);
 
+            let active = null;
+            if (activeJobsRes && activeJobsRes.ok) {
+                const aData = await activeJobsRes.json();
+                const activeList = aData.jobs || [];
+                active = activeList[0] || null;
+            }
+
             if (jobsRes.ok) {
                 const jData = await jobsRes.json();
                 const allJobs = jData.jobs || [];
                 setRecentJobs(allJobs);
-                const active = allJobs.find(j => ['queued', 'preflight', 'in_progress', 'cancel_requested'].includes(j.status));
-                setActiveBackupJob(active || null);
+                if (!active) {
+                    active = allJobs.find(j => ['queued', 'preflight', 'in_progress', 'cancel_requested'].includes(j.status)) || null;
+                }
             }
+
+            setActiveBackupJob(active);
         } catch (err) {
             setError(err.message);
         } finally {
@@ -188,13 +199,39 @@ export default function BackupsView({ onNavigate }) {
                 clearInterval(jobPollRef.current);
                 jobPollRef.current = null;
             }
-            return;
+
+            const pollForNewActiveJob = async () => {
+                try {
+                    const res = await fetch(`${restUrl}jobs?active=1`, {
+                        headers: { 'X-WP-Nonce': nonce },
+                        cache: 'no-store',
+                    });
+                    if (res.ok) {
+                        const data = await res.json();
+                        const active = (data.jobs || [])[0] || null;
+                        if (active) {
+                            setActiveBackupJob(active);
+                        }
+                    }
+                } catch (e) {
+                    // Ignore transient network errors
+                }
+            };
+
+            jobPollRef.current = setInterval(pollForNewActiveJob, 5000);
+            return () => {
+                if (jobPollRef.current) {
+                    clearInterval(jobPollRef.current);
+                    jobPollRef.current = null;
+                }
+            };
         }
 
         const pollJobStatus = async () => {
             try {
                 const res = await fetch(`${restUrl}jobs/${activeBackupJob.job_id}`, {
                     headers: { 'X-WP-Nonce': nonce },
+                    cache: 'no-store',
                 });
                 if (res.ok) {
                     const updated = await res.json();
@@ -206,7 +243,7 @@ export default function BackupsView({ onNavigate }) {
                             message: sprintf(__('Backup "%s" completed successfully!', 'wp-backup-migrator'), updated.name),
                         });
                         // Automatically reload packages to show the new package immediately
-                        const pRes = await fetch(`${restUrl}packages`, { headers: { 'X-WP-Nonce': nonce } });
+                        const pRes = await fetch(`${restUrl}packages`, { headers: { 'X-WP-Nonce': nonce }, cache: 'no-store' });
                         if (pRes.ok) {
                             const pData = await pRes.json();
                             setPackages(pData.packages || []);
@@ -724,6 +761,9 @@ export default function BackupsView({ onNavigate }) {
                             description={__('Create your first WordPress backup package to store files and database snapshots safely.', 'wp-backup-migrator')}
                             actionLabel={__('Create First Backup', 'wp-backup-migrator')}
                             onAction={() => onNavigate('create-backup')}
+                            actionDisabled={!!(activeBackupJob && ['queued', 'preflight', 'in_progress', 'cancel_requested'].includes(activeBackupJob.status)) || !!activeJob}
+                            actionTitle={(activeBackupJob && ['queued', 'preflight', 'in_progress', 'cancel_requested'].includes(activeBackupJob.status)) || activeJob ? __('A backup is already in progress. Please wait until it completes.', 'wp-backup-migrator') : undefined}
+                            actionNote={(activeBackupJob && ['queued', 'preflight', 'in_progress', 'cancel_requested'].includes(activeBackupJob.status)) || activeJob ? __('A backup is currently running. Creating a new backup is disabled until the active job finishes.', 'wp-backup-migrator') : undefined}
                         />
                     )}
                 </CardBody>

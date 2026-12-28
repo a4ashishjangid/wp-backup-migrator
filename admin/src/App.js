@@ -77,15 +77,14 @@ export default function App() {
         const nonce = appData.nonce || '';
         const fetchActive = async () => {
             try {
-                const res = await fetch(`${restUrl}jobs`, {
+                const res = await fetch(`${restUrl}jobs?active=1`, {
                     headers: { 'X-WP-Nonce': nonce },
+                    cache: 'no-store',
                 });
                 if (!res.ok) return;
                 const data = await res.json();
-                const found = (data.jobs || []).find((j) =>
-                    ['queued', 'preflight', 'in_progress', 'cancel_requested'].includes(j.status)
-                );
-                setActiveJob(found || null);
+                const found = (data.jobs || [])[0] || null;
+                setActiveJob(found);
             } catch (e) {
                 // Ignore transient errors
             }
@@ -185,13 +184,13 @@ export default function App() {
                             </div>
                         )}
                         <ErrorBoundary>
-                            {activeTab === 'dashboard' && <DashboardView onNavigate={setActiveTab} />}
-                            {activeTab === 'create-backup' && <CreateBackupView onNavigate={setActiveTab} />}
-                            {activeTab === 'backups' && <BackupsView onNavigate={setActiveTab} />}
+                            {activeTab === 'dashboard' && <DashboardView onNavigate={setActiveTab} activeJob={activeJob} />}
+                            {activeTab === 'create-backup' && <CreateBackupView onNavigate={setActiveTab} activeJob={activeJob} />}
+                            {activeTab === 'backups' && <BackupsView onNavigate={setActiveTab} activeJob={activeJob} />}
                             {activeTab === 'scheduling' && <SchedulingView />}
                             {activeTab === 'migration' && <MigrationView onNavigate={setActiveTab} />}
                             {activeTab === 'settings' && <SettingsView />}
-                            {activeTab === 'instructions' && <InstructionsView onNavigate={setActiveTab} />}
+                            {activeTab === 'instructions' && <InstructionsView onNavigate={setActiveTab} activeJob={activeJob} />}
                             {activeTab === 'logs' && <LogsView />}
                             {activeTab === 'system-status' && <SystemStatusView />}
                             {activeTab === 'diagnostics' && <DiagnosticsView />}

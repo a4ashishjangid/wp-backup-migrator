@@ -1970,6 +1970,15 @@ class RestController
      */
     public function listBackupJobs($request)
     {
+        $activeOnly = filter_var($request->get_param('active'), FILTER_VALIDATE_BOOLEAN);
+        if ($activeOnly) {
+            $jobs = JobManager::getActiveJobs();
+            return rest_ensure_response([
+                'jobs'  => $jobs,
+                'total' => count($jobs),
+            ]);
+        }
+
         $limit = (int) $request->get_param('limit') ?: 50;
         $offset = (int) $request->get_param('offset') ?: 0;
         $status = $request->get_param('status') ? sanitize_key($request->get_param('status')) : null;

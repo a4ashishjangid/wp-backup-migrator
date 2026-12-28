@@ -1760,16 +1760,85 @@ class RestController
             ob_end_clean();
         }
 
+        if (function_exists('set_time_limit')) {
+            @set_time_limit(0);
+        }
+        if (function_exists('ini_set')) {
+            @ini_set('zlib.output_compression', 'Off');
+        }
+        if (function_exists('apache_setenv')) {
+            @apache_setenv('no-gzip', '1');
+        }
+
+        $start = 0;
+        $end = $fileSize > 0 ? ($fileSize - 1) : 0;
+        $isRange = false;
+
+        $rangeHeader = isset($_SERVER['HTTP_RANGE']) ? (string) $_SERVER['HTTP_RANGE'] : '';
+        if ($fileSize > 0 && preg_match('/^bytes=(\d*)-(\d*)$/i', trim($rangeHeader), $m)) {
+            $reqStart = $m[1] !== '' ? (int) $m[1] : null;
+            $reqEnd = $m[2] !== '' ? (int) $m[2] : null;
+
+            if ($reqStart === null && $reqEnd !== null) {
+                $start = max(0, $fileSize - $reqEnd);
+                $end = $fileSize - 1;
+            } elseif ($reqStart !== null) {
+                $start = $reqStart;
+                $end = ($reqEnd !== null) ? min($reqEnd, $fileSize - 1) : ($fileSize - 1);
+            }
+
+            if ($start > $end || $start >= $fileSize) {
+                status_header(416);
+                header('Content-Range: bytes */' . $fileSize);
+                exit;
+            }
+            $isRange = true;
+        }
+
+        $length = $fileSize > 0 ? ($end - $start + 1) : 0;
+
+        if ($isRange) {
+            status_header(206);
+            header('Content-Range: bytes ' . $start . '-' . $end . '/' . $fileSize);
+        } else {
+            status_header(200);
+        }
+
         header('Content-Description: File Transfer');
         header('Content-Type: ' . $contentType);
         header('Content-Disposition: attachment; filename="' . $downloadFilename . '"');
         header('Content-Transfer-Encoding: binary');
+        header('Accept-Ranges: bytes');
+        header('X-Accel-Buffering: no');
         header('Expires: 0');
-        header('Cache-Control: must-revalidate, post-check=0, pre-check=0');
+        header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
         header('Pragma: public');
-        header('Content-Length: ' . $fileSize);
+        header('Content-Length: ' . $length);
 
-        readfile($realFile);
+        $fp = @fopen($realFile, 'rb');
+        if (!$fp) {
+            exit;
+        }
+
+        if ($start > 0) {
+            @fseek($fp, $start);
+        }
+
+        $bytesRemaining = $length;
+        $chunkSize = 1048576; // 1 MiB
+        while ($bytesRemaining > 0 && !feof($fp) && !connection_aborted()) {
+            $toRead = ($bytesRemaining > $chunkSize) ? $chunkSize : $bytesRemaining;
+            $buffer = fread($fp, $toRead);
+            if ($buffer === false || $buffer === '') {
+                break;
+            }
+            echo $buffer;
+            $bytesRemaining -= strlen($buffer);
+            if (function_exists('flush')) {
+                @flush();
+            }
+        }
+        @fclose($fp);
         exit;
     }
 
@@ -2166,16 +2235,85 @@ class RestController
             ob_end_clean();
         }
 
+        if (function_exists('set_time_limit')) {
+            @set_time_limit(0);
+        }
+        if (function_exists('ini_set')) {
+            @ini_set('zlib.output_compression', 'Off');
+        }
+        if (function_exists('apache_setenv')) {
+            @apache_setenv('no-gzip', '1');
+        }
+
+        $start = 0;
+        $end = $fileSize > 0 ? ($fileSize - 1) : 0;
+        $isRange = false;
+
+        $rangeHeader = isset($_SERVER['HTTP_RANGE']) ? (string) $_SERVER['HTTP_RANGE'] : '';
+        if ($fileSize > 0 && preg_match('/^bytes=(\d*)-(\d*)$/i', trim($rangeHeader), $m)) {
+            $reqStart = $m[1] !== '' ? (int) $m[1] : null;
+            $reqEnd = $m[2] !== '' ? (int) $m[2] : null;
+
+            if ($reqStart === null && $reqEnd !== null) {
+                $start = max(0, $fileSize - $reqEnd);
+                $end = $fileSize - 1;
+            } elseif ($reqStart !== null) {
+                $start = $reqStart;
+                $end = ($reqEnd !== null) ? min($reqEnd, $fileSize - 1) : ($fileSize - 1);
+            }
+
+            if ($start > $end || $start >= $fileSize) {
+                status_header(416);
+                header('Content-Range: bytes */' . $fileSize);
+                exit;
+            }
+            $isRange = true;
+        }
+
+        $length = $fileSize > 0 ? ($end - $start + 1) : 0;
+
+        if ($isRange) {
+            status_header(206);
+            header('Content-Range: bytes ' . $start . '-' . $end . '/' . $fileSize);
+        } else {
+            status_header(200);
+        }
+
         header('Content-Description: File Transfer');
         header('Content-Type: ' . $contentType);
         header('Content-Disposition: attachment; filename="' . $downloadFilename . '"');
         header('Content-Transfer-Encoding: binary');
+        header('Accept-Ranges: bytes');
+        header('X-Accel-Buffering: no');
         header('Expires: 0');
-        header('Cache-Control: must-revalidate, post-check=0, pre-check=0');
+        header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
         header('Pragma: public');
-        header('Content-Length: ' . $fileSize);
+        header('Content-Length: ' . $length);
 
-        readfile($realFile);
+        $fp = @fopen($realFile, 'rb');
+        if (!$fp) {
+            exit;
+        }
+
+        if ($start > 0) {
+            @fseek($fp, $start);
+        }
+
+        $bytesRemaining = $length;
+        $chunkSize = 1048576; // 1 MiB
+        while ($bytesRemaining > 0 && !feof($fp) && !connection_aborted()) {
+            $toRead = ($bytesRemaining > $chunkSize) ? $chunkSize : $bytesRemaining;
+            $buffer = fread($fp, $toRead);
+            if ($buffer === false || $buffer === '') {
+                break;
+            }
+            echo $buffer;
+            $bytesRemaining -= strlen($buffer);
+            if (function_exists('flush')) {
+                @flush();
+            }
+        }
+        @fclose($fp);
         exit;
     }
 
